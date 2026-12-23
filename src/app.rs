@@ -19,11 +19,12 @@ use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::display::Display;
 use crate::fence_window::{
-    self, Common, FenceWindow, WM_CHECK_DISPLAY, WM_EXIT, WM_FENCE_LOST, WM_LINK_FOLDER, WM_NEW_FENCE, WM_REMOVE_FENCE,
+    self, Common, FenceWindow, WM_ADD_ALL_FOLDERS, WM_CHECK_DISPLAY, WM_EXIT, WM_FENCE_LOST, WM_LINK_FOLDER,
+    WM_NEW_FENCE, WM_REMOVE_FENCE,
 };
 use crate::layout_storage::{self, Fence, LayoutFile, Place, ViewSettings};
 use crate::options::Options;
-use crate::snapping::{self, Rect};
+use crate::snapping::{self, MinimumSize, Rect};
 use crate::{folders, grid_overlay, prompt, shell_view};
 
 const RESTORE_TIMER: usize = 1;
@@ -34,6 +35,10 @@ const WATCH_TIMER: usize = 2;
 const WATCH_INTERVAL_MS: u32 = 1000;
 /// Folders are checked once in this many watch intervals.
 const FOLDER_CHECK_EVERY: u32 = 5;
+
+/// New fences may be made this small, in logical pixels, so that they all fit.
+const SMALLEST_NEW_WIDTH: u32 = 200;
+const SMALLEST_NEW_HEIGHT: u32 = 120;
 
 /// Everything runs on one thread, so the state lives in a thread-local.
 struct App {
@@ -177,7 +182,7 @@ impl App {
         self.ask(|| {
             while let Some(name) = prompt::ask_name() {
                 match folders::create(&self.options.default_folder, &name) {
-                    Ok(folder) => return self.add(folder),
+                    Ok(folder) => return self.add(vec![folder]),
                     Err(problem) => prompt::warn(&problem),
                 }
             }
@@ -187,7 +192,7 @@ impl App {
     fn link_folder(&self) {
         self.ask(|| {
             if let Some(folder) = prompt::pick_folder() {
-                self.add(folder);
+                self.add(vec![folder]);
             }
         });
     }
@@ -200,28 +205,72 @@ impl App {
         }
     }
 
-    fn add(&self, folder: PathBuf) {
+    /// Offers a fence for each folder in the default folder that has none.
+    fn add_all_folders(&self) {
+        let default_folder = &self.options.default_folder;
+        let shown: Vec<PathBuf> = self.fences().iter().map(|fence| fence.record().folder).collect();
+        self.ask(|| {
+            let folders = match folders::without_fence(default_folder, &shown) {
+                Ok(folders) => folders,
+                Err(error) => {
+                    return prompt::warn(&format!("Could not read {}.\n\n{error}", default_folder.display()));
+                }
+            };
+            if folders.is_empty() {
+                return prompt::inform(&format!(
+                    "Every folder in {} already has a fence.",
+                    default_folder.display()
+                ));
+            }
+            let names: Vec<String> = folders.iter().map(|folder| folders::title_for(folder)).collect();
+            let question = format!(
+                "Add {} from {}?\n\n{}",
+                if names.len() == 1 {
+                    "1 fence".to_owned()
+                } else {
+                    format!("{} fences", names.len())
+                },
+                default_folder.display(),
+                names.join("\n")
+            );
+            if prompt::confirm(&question) {
+                self.add(folders);
+            }
+        });
+    }
+
+    /// Adds a fence for each folder, in free places.
+    fn add(&self, folders: Vec<PathBuf>) {
         let display = self.display.get();
         let taken: Vec<Rect> = self.fences().iter().map(|fence| fence.bounds()).collect();
-        let bounds = snapping::free_spot(
-            &taken,
-            snapping::scale(fence_window::WIDTH, display.dpi),
-            snapping::scale(fence_window::HEIGHT, display.dpi),
-            display.area,
-            snapping::scale(self.options.grid_spacing, display.dpi),
-        );
-        let place = Place::new(bounds, display.area, display.dpi);
-        let record = Fence {
-            title: folders::title_for(&folder),
-            folder,
-            locked: false,
-            view: ViewSettings::default(),
-            places: BTreeMap::from([(display.key(), place)]),
+        let scaled = |logical| snapping::scale(logical, display.dpi);
+        let smallest = MinimumSize {
+            width: scaled(SMALLEST_NEW_WIDTH),
+            height: scaled(SMALLEST_NEW_HEIGHT),
         };
-        match self.create_fence(record) {
-            Ok(()) => self.save(),
-            Err(error) => prompt::warn(&format!("Could not create the fence.\n\n{error}")),
+        let spots = snapping::free_spots(
+            folders.len(),
+            &taken,
+            (scaled(fence_window::WIDTH), scaled(fence_window::HEIGHT)),
+            smallest,
+            display.area,
+            scaled(self.options.grid_spacing),
+        );
+        for (folder, bounds) in folders.into_iter().zip(spots) {
+            let place = Place::new(bounds, display.area, display.dpi);
+            let record = Fence {
+                title: folders::title_for(&folder),
+                folder,
+                locked: false,
+                view: ViewSettings::default(),
+                places: BTreeMap::from([(display.key(), place)]),
+            };
+            if let Err(error) = self.create_fence(record) {
+                prompt::warn(&format!("Could not create the fence.\n\n{error}"));
+                break;
+            }
         }
+        self.save();
     }
 
     fn remove(&self, window: HWND) {
@@ -403,6 +452,7 @@ unsafe extern "system" fn controller_procedure(window: HWND, message: u32, wpara
         match message {
             WM_NEW_FENCE => app.new_fence(),
             WM_LINK_FOLDER => app.link_folder(),
+            WM_ADD_ALL_FOLDERS => app.add_all_folders(),
             WM_REMOVE_FENCE => app.remove(HWND(wparam.0 as *mut _)),
             // SAFETY: only ends this thread's message loop.
             WM_EXIT => unsafe { PostQuitMessage(0) },

@@ -29,6 +29,12 @@ pub fn warn(text: &str) {
     };
 }
 
+pub fn inform(text: &str) {
+    let style = MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND;
+    // SAFETY: both strings outlive the call.
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Kraal"), style) };
+}
+
 /// Returns true if the user chose OK.
 pub fn confirm(text: &str) -> bool {
     let style = MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND;

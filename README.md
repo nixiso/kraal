@@ -19,6 +19,7 @@ Fences sit behind other windows. Press Win+D to see them.
 ## Using fences
 
 - **Right-click the title bar** for the view, sorting, rename, lock, new fence, remove and exit.
+- **Add fences for all folders** in that menu adds a fence for each folder in the default folder that has none yet.
 - Drag the title bar to move a fence. Drag an edge or corner to resize it.
 - Fences snap to a grid, which shows while you drag. Hold Alt to place one freely, or press Esc to cancel.
 - Renaming changes only the title. Removing a fence keeps its folder and files.

@@ -124,31 +124,68 @@ pub fn fit(rect: Rect, area: Rect, spacing: i32) -> Rect {
     snap_move(sized, area, spacing)
 }
 
-/// Finds room for a new fence, looking down each column from the right. If the
-/// area is full, returns the top right corner.
-pub fn free_spot(taken: &[Rect], width: i32, height: i32, area: Rect, spacing: i32) -> Rect {
-    let at = |left, top| Rect {
+/// The top right corner, with one empty grid cell around the outside.
+fn first_spot(width: i32, height: i32, area: Rect, spacing: i32) -> Rect {
+    let left = area.right - width - spacing;
+    let top = area.top + spacing;
+    let spot = Rect {
         left,
         top,
         right: left + width,
         bottom: top + height,
     };
+    snap_move(spot, area, spacing)
+}
+
+/// Looks down each column, starting from the right.
+fn find_free(taken: &[Rect], width: i32, height: i32, area: Rect, spacing: i32) -> Option<Rect> {
     let overlaps = |a: Rect, b: &Rect| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-    // One empty grid cell is left around the outside.
-    let corner = snap_move(at(area.right - width - spacing, area.top + spacing), area, spacing);
-    let mut left = corner.left;
-    while left >= area.left {
-        let mut top = corner.top;
-        while top + height <= area.bottom {
-            let candidate = at(left, top);
-            if !taken.iter().any(|fence| overlaps(candidate, fence)) {
-                return candidate;
+    let first = first_spot(width, height, area, spacing);
+    let mut column = first;
+    while column.left >= area.left {
+        let mut spot = column;
+        while spot.bottom <= area.bottom {
+            if !taken.iter().any(|fence| overlaps(spot, fence)) {
+                return Some(spot);
             }
-            top += spacing;
+            spot = moved_by(spot, 0, spacing);
         }
-        left -= spacing;
+        column = moved_by(column, -spacing, 0);
     }
-    corner
+    None
+}
+
+/// Finds room for several new fences of one size. Starts at `width` by `height`
+/// and shrinks until they all fit. If even `smallest` does not fit, the ones
+/// left over share the top right corner.
+pub fn free_spots(
+    count: usize,
+    taken: &[Rect],
+    (width, height): (i32, i32),
+    smallest: MinimumSize,
+    area: Rect,
+    spacing: i32,
+) -> Vec<Rect> {
+    let mut size = (snap(width, 0, spacing), snap(height, 0, spacing));
+    loop {
+        let mut all = taken.to_vec();
+        while all.len() < taken.len() + count {
+            match find_free(&all, size.0, size.1, area, spacing) {
+                Some(spot) => all.push(spot),
+                None => break,
+            }
+        }
+        let next_width = size.0 - spacing;
+        // Keeps the shape, as far as the grid allows.
+        let next = (next_width, snap(next_width * height / width, 0, spacing));
+        let can_shrink = next.0 >= smallest.width && next.1 >= smallest.height;
+        if all.len() == taken.len() + count || !can_shrink {
+            let mut spots = all.split_off(taken.len());
+            spots.resize(count, first_spot(size.0, size.1, area, spacing));
+            return spots;
+        }
+        size = next;
+    }
 }
 
 /// Shifts the whole rectangle.
@@ -241,14 +278,48 @@ mod tests {
     }
 
     #[test]
-    fn new_fences_do_not_cover_others() {
-        let first = free_spot(&[], 520, 360, AREA, 40);
-        assert_eq!(first, rect(1360, 40, 1880, 400));
-        let second = free_spot(&[first], 520, 360, AREA, 40);
-        assert_eq!(second, rect(1360, 400, 1880, 760));
-        let third = free_spot(&[first, second], 520, 360, AREA, 40);
-        assert_eq!(third, rect(840, 40, 1360, 400));
-        assert_eq!(free_spot(&[AREA], 520, 360, AREA, 40), first);
+    fn new_fences_fill_columns_from_the_right() {
+        let smallest = MinimumSize {
+            width: 200,
+            height: 120,
+        };
+        let spots = free_spots(3, &[], (520, 360), smallest, AREA, 40);
+        assert_eq!(
+            spots,
+            [
+                rect(1360, 40, 1880, 400),
+                rect(1360, 400, 1880, 760),
+                rect(840, 40, 1360, 400)
+            ]
+        );
+        // No room at all: the smallest size, in the corner.
+        let full = free_spots(1, &[AREA], (520, 360), smallest, AREA, 40);
+        assert_eq!((full[0].right, full[0].top), (1880, 40));
+    }
+
+    #[test]
+    fn several_new_fences_shrink_until_they_fit() {
+        let smallest = MinimumSize {
+            width: 200,
+            height: 120,
+        };
+        let taken = [rect(1360, 40, 1880, 400)];
+        let place = |count| free_spots(count, &taken, (520, 360), smallest, AREA, 40);
+        assert_eq!(place(1), [rect(1360, 400, 1880, 760)]);
+        for count in [0, 1, 4, 8, 15, 25] {
+            let spots = place(count);
+            assert_eq!(spots.len(), count);
+            for (index, a) in spots.iter().enumerate() {
+                assert!(a.left >= 0 && a.top >= 0 && a.right <= 1920 && a.bottom <= 1032);
+                assert!([a.left, a.top, a.right, a.bottom].iter().all(|edge| edge % 40 == 0));
+                for b in spots[index + 1..].iter().chain(&taken) {
+                    let apart = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+                    assert!(apart, "{count}: {a:?} {b:?}");
+                }
+            }
+        }
+        // Far too many: still one place each, and it does not run forever.
+        assert_eq!(place(500).len(), 500);
     }
 
     #[test]

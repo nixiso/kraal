@@ -42,6 +42,8 @@ pub const WM_REMOVE_FENCE: u32 = WM_APP + 11;
 pub const WM_NEW_FENCE: u32 = WM_APP + 12;
 /// The user asked for another fence, showing an existing folder.
 pub const WM_LINK_FOLDER: u32 = WM_APP + 13;
+/// The user asked for a fence for every folder in the default folder.
+pub const WM_ADD_ALL_FOLDERS: u32 = WM_APP + 16;
 /// The user asked to exit.
 pub const WM_EXIT: u32 = WM_APP + 14;
 /// The display may have changed.
@@ -597,6 +599,7 @@ impl FenceWindow {
             Command::OpenFolder => shell_view::open_folder(&record.folder),
             Command::NewFence => self.tell_controller(WM_NEW_FENCE),
             Command::LinkFolder => self.tell_controller(WM_LINK_FOLDER),
+            Command::AddAllFolders => self.tell_controller(WM_ADD_ALL_FOLDERS),
             Command::Remove => self.tell_controller(WM_REMOVE_FENCE),
             Command::Exit => self.tell_controller(WM_EXIT),
         }

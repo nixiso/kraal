@@ -19,6 +19,7 @@ pub enum Command {
     OpenFolder,
     NewFence,
     LinkFolder,
+    AddAllFolders,
     Remove,
     Exit,
 }
@@ -113,6 +114,7 @@ pub fn show(window: HWND, at: POINT, fence: &Fence) -> Result<Option<Command>> {
     separator(&menu)?;
     builder.item(&menu, "New fence...", false, Command::NewFence)?;
     builder.item(&menu, "New fence from existing folder...", false, Command::LinkFolder)?;
+    builder.item(&menu, "Add fences for all folders...", false, Command::AddAllFolders)?;
     builder.item(&menu, "Remove fence...", false, Command::Remove)?;
     separator(&menu)?;
     builder.item(&menu, "Exit Kraal", false, Command::Exit)?;

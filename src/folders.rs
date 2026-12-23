@@ -1,6 +1,8 @@
 //! Creates the folders behind new fences, free of Win32 calls.
 
 use std::fs;
+use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Checks a folder name against the Windows rules. The error is shown to the user.
@@ -40,6 +42,26 @@ pub fn create(default_folder: &Path, name: &str) -> Result<PathBuf, String> {
     let folder = default_folder.join(name);
     fs::create_dir_all(&folder).map_err(|error| format!("Could not create {}.\n\n{error}", folder.display()))?;
     Ok(folder)
+}
+
+/// The folders directly inside `default_folder` that are not in `shown`, by
+/// name. Hidden and system folders are left out.
+pub fn without_fence(default_folder: &Path, shown: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    // Windows ignores case in paths. Collecting the parts drops a trailing slash.
+    let comparable = |path: &Path| path.components().collect::<PathBuf>().to_string_lossy().to_lowercase();
+    let shown: Vec<String> = shown.iter().map(|path| comparable(path)).collect();
+    let mut found = Vec::new();
+    for entry in fs::read_dir(default_folder)? {
+        let entry = entry?;
+        let details = entry.metadata()?;
+        let is_ordinary = details.is_dir() && details.file_attributes() & HIDDEN_OR_SYSTEM == 0;
+        if is_ordinary && !shown.contains(&comparable(&entry.path())) {
+            found.push(entry.path());
+        }
+    }
+    found.sort_by_key(|path| comparable(path));
+    Ok(found)
 }
 
 /// The last part of the path, or the whole path for a drive such as `D:\`.
@@ -86,6 +108,20 @@ mod tests {
         let missing = root.path().join("Missing");
         assert!(create(&missing.join("Portals"), "Work").is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn only_folders_without_a_fence_are_listed() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["beta", "Alpha", "Shown", "gamma"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        fs::write(root.path().join("file.txt"), "x").unwrap();
+        let shown = [root.path().join("SHOWN/"), PathBuf::from(r"C:\Elsewhere\beta")];
+        let found = without_fence(root.path(), &shown).unwrap();
+        let names: Vec<String> = found.iter().map(|path| title_for(path)).collect();
+        assert_eq!(names, ["Alpha", "beta", "gamma"]);
+        assert!(without_fence(&root.path().join("missing"), &[]).is_err());
     }
 
     #[test]
