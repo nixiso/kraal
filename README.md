@@ -3,7 +3,11 @@
 Shows folders as framed, translucent panels ("fences") on the Windows desktop.
 The spec is in [docs/kraal-spec.md](docs/kraal-spec.md).
 
-**Status: milestone 1.** One fence, showing a temporary test folder. It cannot be moved or resized yet, and nothing is saved.
+**Status: milestone 2.** One fence, showing a temporary test folder. It can be moved and resized, but nothing is saved yet.
+
+- Drag the title bar to move the fence. Drag an edge or corner to resize it.
+- It snaps to a grid, which shows while you drag. Hold Alt to place it freely.
+- Press Esc while dragging to put it back.
 
 ## Build and run
 
@@ -18,7 +22,7 @@ It shows `%TEMP%\Kraal test folder`, which is created on first run.
 
 To exit, click the fence and press Alt+F4, or press Ctrl+C in the terminal.
 
-## Options for milestone 1
+## Temporary options
 
 Pass these after `--`, for example `cargo run -- --view details`.
 
@@ -27,6 +31,7 @@ Pass these after `--`, for example `cargo run -- --view details`.
 | `--folder` | a path | the test folder |
 | `--view` | `icons`, `details` | `icons` |
 | `--opacity` | 20 to 100 | 85 |
+| `--grid` | 5 to 200 logical pixels | 20 |
 | `--list` | `classic`, `modern` | `classic` |
 | `--dark` | `none`, `colours`, `theme`, `both` | `both` |
 | `--anchor` | `owned`, `bottom` | `owned` |
@@ -48,9 +53,11 @@ cargo test
 | --- | --- |
 | `src/app.rs` | Start-up, message loop, recovery when Explorer restarts |
 | `src/fence_window.rs` | The framed, translucent window |
+| `src/grid_overlay.rs` | The grid shown while dragging |
+| `src/display.rs` | Work area and DPI of the primary display |
 | `src/shell_view.rs` | The Explorer view inside it, and its dark theme |
 | `src/options.rs` | Command-line options |
 | `src/test_folder.rs` | Creates the test folder |
-| `src/snapping.rs` | Grid arithmetic, tested but not used until milestone 2 |
+| `src/snapping.rs` | Move, resize and grid arithmetic |
 | `src/layout_storage.rs` | Layout files, tested but not used until milestone 3 |
 | `src/tray.rs` | Placeholder until milestone 4 |

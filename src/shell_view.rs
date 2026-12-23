@@ -1,0 +1,330 @@
+//! Hosts the File Explorer view (`IExplorerBrowser`) inside a fence.
+
+use std::path::Path;
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
+use windows::Win32::Graphics::Gdi::SetTextColor;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Controls::{
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
+    SetWindowTheme,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, EBO_NOBORDER, EBO_NOPERSISTVIEWSTATE, EBO_NOTRAVELLOG, ExplorerBrowser, FOLDERSETTINGS,
+    FVM_DETAILS, FVM_ICON, FVO_VISTALAYOUT, FWF_NOCLIENTEDGE, FWF_NOHEADERINALLVIEWS, IExplorerBrowser,
+    IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IFolderView2, IFolderViewOptions, IInputObject, ILClone,
+    ILFree, IShellItem, IShellView, IVisualProperties, RemoveWindowSubclass, SBSP_ABSOLUTE, SEE_MASK_IDLIST,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SICHINT_CANONICAL,
+    SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL, SetWindowSubclass, ShellExecuteExW, VPCF_BACKGROUND, VPCF_SORTCOLUMN,
+    VPCF_SUBTEXT, VPCF_TEXT, VPCF_TEXTBACKGROUND,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetClassNameW, GetParent, IsChild, MSG, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_NCDESTROY,
+    WM_NOTIFY,
+};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement, w};
+
+use crate::options::{Dark, List, View};
+
+/// Posted to the fence when the user opens a folder. `lparam` is an item ID
+/// list that the receiver passes to [`open_in_explorer`].
+pub const WM_OPEN_FOLDER: u32 = WM_APP + 1;
+/// Posted to the fence when the view's windows exist and can be themed.
+pub const WM_VIEW_READY: u32 = WM_APP + 2;
+
+pub const BACKGROUND: COLORREF = COLORREF(0x001c_1c1c);
+const TEXT: COLORREF = COLORREF(0x00f0_f0f0);
+const SUBTEXT: COLORREF = COLORREF(0x00a0_a0a0);
+
+/// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`: tells the browser not to navigate.
+const CANCELLED: HRESULT = HRESULT(0x8007_04C7_u32 as i32);
+
+pub struct ShellView {
+    browser: IExplorerBrowser,
+    events_cookie: u32,
+}
+
+impl ShellView {
+    /// Creates the view as a child of `parent` and shows `folder` in it.
+    pub fn create(parent: HWND, area: RECT, folder: &Path, view: View, list: List) -> Result<Self> {
+        let mode = match view {
+            View::Icons => FVM_ICON,
+            View::Details => FVM_DETAILS,
+        };
+        let settings = FOLDERSETTINGS {
+            ViewMode: mode.0 as u32,
+            fFlags: (FWF_NOCLIENTEDGE | FWF_NOHEADERINALLVIEWS).0 as u32,
+        };
+
+        let path = HSTRING::from(folder);
+
+        // SAFETY: OLE is initialised on this thread, `parent` is a live window
+        // owned by this thread, and every pointer refers to a local that
+        // outlives the call it is passed to.
+        unsafe {
+            let folder: IShellItem = SHCreateItemFromParsingName(&path, None)?;
+            let browser: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
+            browser.SetOptions(EBO_NOBORDER | EBO_NOPERSISTVIEWSTATE | EBO_NOTRAVELLOG)?;
+            browser.Initialize(parent, &area, Some(&settings))?;
+            if list == List::Classic {
+                let options: IFolderViewOptions = browser.cast()?;
+                options.SetFolderViewOptions(FVO_VISTALAYOUT, FVO_VISTALAYOUT)?;
+            }
+
+            // From here on, dropping `shell_view` destroys the browser.
+            let mut shell_view = Self {
+                browser,
+                events_cookie: 0,
+            };
+            let events: IExplorerBrowserEvents = BrowserEvents {
+                fence: parent.0 as isize,
+                folder: path,
+            }
+            .into();
+            shell_view.events_cookie = shell_view.browser.Advise(&events)?;
+            shell_view.browser.BrowseToObject(&folder, SBSP_ABSOLUTE)?;
+            Ok(shell_view)
+        }
+    }
+
+    pub fn set_area(&self, area: RECT) {
+        // SAFETY: the browser is alive for as long as `self`.
+        if let Err(error) = unsafe { self.browser.SetRect(None, area) } {
+            tracing::warn!("could not resize the view: {error}");
+        }
+    }
+
+    pub fn focus(&self) {
+        // SAFETY: the browser is alive, and a null message is allowed here.
+        let result = unsafe {
+            self.browser
+                .cast::<IInputObject>()
+                .and_then(|input| input.UIActivateIO(true, std::ptr::null()))
+        };
+        if let Err(error) = result {
+            tracing::warn!("could not focus the view: {error}");
+        }
+    }
+
+    /// Offers a message to the view first, so F2, Delete, Ctrl+C and so on
+    /// work. Returns true if the view used it.
+    pub fn translate(&self, message: &MSG) -> bool {
+        let Ok(input) = self.browser.cast::<IInputObject>() else {
+            return false;
+        };
+        // The generated wrapper turns both S_OK (used) and S_FALSE (not used)
+        // into Ok(()), so the method is called directly to tell them apart.
+        // SAFETY: `input` is a live COM object, the function pointer comes from
+        // its own table, and `message` is valid for the call.
+        unsafe { (input.vtable().TranslateAcceleratorIO)(input.as_raw(), message) == S_OK }
+    }
+
+    /// Applies the chosen dark method, and logs what each call reported.
+    pub fn apply_dark(&self, fence: HWND, dark: Dark) {
+        if dark == Dark::None {
+            return;
+        }
+        // SAFETY: the browser is alive, and the strings are static.
+        unsafe {
+            match self.browser.GetCurrentView::<IVisualProperties>() {
+                Ok(visual) => {
+                    if dark != Dark::Theme {
+                        for (part, colour) in [
+                            (VPCF_BACKGROUND, BACKGROUND),
+                            (VPCF_TEXT, TEXT),
+                            (VPCF_SUBTEXT, SUBTEXT),
+                            (VPCF_TEXTBACKGROUND, BACKGROUND),
+                            (VPCF_SORTCOLUMN, BACKGROUND),
+                        ] {
+                            tracing::info!(
+                                "IVisualProperties::SetColor({}) -> {:?}",
+                                part.0,
+                                visual.SetColor(part, colour)
+                            );
+                        }
+                    }
+                    if dark != Dark::Colours {
+                        let result = visual.SetTheme(w!("DarkMode_Explorer"), PCWSTR::null());
+                        tracing::info!("IVisualProperties::SetTheme -> {result:?}");
+                    }
+                }
+                Err(error) => tracing::warn!("the view has no IVisualProperties: {error}"),
+            }
+            if dark != Dark::Colours {
+                // The return value carries no information for this function.
+                let _ = EnumChildWindows(Some(fence), Some(theme_child), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn log_state(&self) {
+        // SAFETY: the browser is alive.
+        let count = unsafe {
+            self.browser
+                .GetCurrentView::<IFolderView2>()
+                .and_then(|view| view.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW))
+        };
+        tracing::info!("view is ready, item count: {count:?}");
+    }
+}
+
+impl Drop for ShellView {
+    fn drop(&mut self) {
+        // SAFETY: called once, on the thread that created the browser. Both
+        // calls only report failure if the browser is already gone.
+        unsafe {
+            if self.events_cookie != 0 {
+                let _ = self.browser.Unadvise(self.events_cookie);
+            }
+            let _ = self.browser.Destroy();
+        }
+    }
+}
+
+/// Is `window` inside `fence`?
+pub fn is_inside(fence: HWND, window: HWND) -> bool {
+    // SAFETY: IsChild accepts any handle, including stale ones.
+    unsafe { IsChild(fence, window).as_bool() }
+}
+
+unsafe extern "system" fn theme_child(window: HWND, _: LPARAM) -> BOOL {
+    let mut buffer = [0u16; 64];
+    // SAFETY: the system passes a live child window, and the buffer is local.
+    unsafe {
+        let length = GetClassNameW(window, &mut buffer) as usize;
+        let class = String::from_utf16_lossy(&buffer[..length]);
+        // List and header controls use different dark theme classes.
+        let theme = if class == "SysHeader32" {
+            w!("DarkMode_ItemsView")
+        } else {
+            w!("DarkMode_Explorer")
+        };
+        let result = SetWindowTheme(window, theme, PCWSTR::null());
+        tracing::info!("SetWindowTheme on {class} -> {result:?}");
+        if class == "SysHeader32"
+            && let Ok(list) = GetParent(window)
+        {
+            // The dark header theme leaves the text black. The header asks its
+            // parent for colours, so the list is where to answer.
+            let added = SetWindowSubclass(list, Some(list_procedure), 1, 0);
+            tracing::info!("header text colour hook added: {}", added.as_bool());
+        }
+    }
+    BOOL(1) // Keep enumerating.
+}
+
+/// Sits in front of the list's own window procedure to colour header text.
+unsafe extern "system" fn list_procedure(
+    list: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: WM_NOTIFY carries an NMHDR, and for NM_CUSTOMDRAW from a header
+    // that is the start of an NMCUSTOMDRAW. Everything else is passed on as is.
+    unsafe {
+        if message == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW {
+            let draw = &*(lparam.0 as *const NMCUSTOMDRAW);
+            if draw.dwDrawStage == CDDS_PREPAINT {
+                return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+            }
+            if draw.dwDrawStage == CDDS_ITEMPREPAINT {
+                SetTextColor(draw.hdc, TEXT);
+                return LRESULT(CDRF_NEWFONT as isize);
+            }
+        }
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(list, Some(list_procedure), id);
+        }
+        DefSubclassProc(list, message, wparam, lparam)
+    }
+}
+
+/// Opens a folder in its own window and frees `id_list`. Windows picks the
+/// program: File Explorer, unless the user has registered another one.
+///
+/// # Safety
+/// `id_list` must come from a [`WM_OPEN_FOLDER`] message and be used only once.
+pub unsafe fn open_in_explorer(id_list: *mut ITEMIDLIST) {
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_IDLIST,
+        lpVerb: w!("open"),
+        lpIDList: id_list.cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the caller hands over a valid list, freed only after its last use.
+    unsafe {
+        let result = ShellExecuteExW(&mut info);
+        tracing::info!("asked Windows to open a folder -> {result:?}");
+        ILFree(Some(id_list));
+    }
+}
+
+/// `implement` requires thread-safe fields, so this holds plain data rather
+/// than a window handle and a COM pointer. `Agile = false` makes COM deliver
+/// calls on the UI thread.
+#[implement(IExplorerBrowserEvents, Agile = false)]
+struct BrowserEvents {
+    /// The fence's window handle, as a number.
+    fence: isize,
+    folder: HSTRING,
+}
+
+impl BrowserEvents {
+    fn fence(&self) -> HWND {
+        HWND(self.fence as *mut _)
+    }
+
+    fn is_own_folder(&self, id_list: *const ITEMIDLIST) -> Result<bool> {
+        // SAFETY: the browser passes a valid absolute list for this call.
+        unsafe {
+            let own: IShellItem = SHCreateItemFromParsingName(&self.folder, None)?;
+            let target: IShellItem = SHCreateItemFromIDList(id_list)?;
+            let how = (SICHINT_CANONICAL.0 | SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL.0) as u32;
+            // Compare gives 0 for "same". Different items may be reported as an
+            // S_FALSE success or as an error, so only an exact 0 counts.
+            Ok(own.Compare(&target, how).is_ok_and(|order| order == 0))
+        }
+    }
+}
+
+impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
+    fn OnNavigationPending(&self, id_list: *const ITEMIDLIST) -> Result<()> {
+        let own = self.is_own_folder(id_list);
+        tracing::info!("navigation requested, own folder: {own:?}");
+        if own? {
+            return Ok(());
+        }
+        // Opening happens later, from the message loop, because starting
+        // Explorer inside this callback could re-enter the browser.
+        // SAFETY: ILClone copies the list. The copy is owned by the message, or
+        // freed here if the message could not be posted.
+        unsafe {
+            let copy = ILClone(id_list);
+            if PostMessageW(Some(self.fence()), WM_OPEN_FOLDER, WPARAM(0), LPARAM(copy as isize)).is_err() {
+                ILFree(Some(copy));
+            }
+        }
+        Err(CANCELLED.into())
+    }
+
+    fn OnViewCreated(&self, _: Ref<IShellView>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnNavigationComplete(&self, _: *const ITEMIDLIST) -> Result<()> {
+        // SAFETY: posting to a window handle is safe even if it has gone.
+        unsafe { PostMessageW(Some(self.fence()), WM_VIEW_READY, WPARAM(0), LPARAM(0)) }
+    }
+
+    fn OnNavigationFailed(&self, _: *const ITEMIDLIST) -> Result<()> {
+        // Also raised after we refuse a navigation, so not always a fault.
+        tracing::info!("a navigation did not complete");
+        Ok(())
+    }
+}
