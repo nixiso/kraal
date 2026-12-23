@@ -15,13 +15,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos,
     GetWindowLongPtrW, GetWindowRect, HTBORDER, HTCAPTION, HTCLIENT, HTLEFT, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA,
-    LoadCursorW, NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOWPOS, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
-    WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SC_CLOSE, SPI_GETNONCLIENTMETRICS, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPOS, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -30,8 +30,9 @@ use crate::grid_overlay::GridOverlay;
 use crate::layout_storage::{Fence, Place, Sort, ViewMode, ViewSettings};
 use crate::menu::{self, Command};
 use crate::rename_box::{RenameBox, WM_RENAME_DONE};
-use crate::shell_view::{self, BACKGROUND, ShellView, WM_OPEN_FOLDER, WM_VIEW_READY};
+use crate::shell_view::{self, ShellView, WM_OPEN_FOLDER, WM_VIEW_READY};
 use crate::snapping::{self, Edges, MinimumSize, Rect, scale};
+use crate::theme::{Palette, Theme};
 
 // Messages to the app's controller window. `wparam` is the fence's window.
 /// Something else destroyed the fence.
@@ -52,10 +53,6 @@ pub const WM_CHECK_DISPLAY: u32 = WM_APP + 15;
 /// Posted to the fence by its folder check. `wparam` is 1 if the folder exists.
 const WM_FOLDER_CHECKED: u32 = WM_APP + 4;
 
-const OUTLINE: COLORREF = COLORREF(0x0060_6060);
-const TITLE_BACKGROUND: COLORREF = COLORREF(0x002d_2d2d);
-const TITLE_TEXT: COLORREF = COLORREF(0x00f0_f0f0);
-
 // Sizes in logical pixels.
 pub const WIDTH: u32 = 520;
 pub const HEIGHT: u32 = 360;
@@ -73,6 +70,8 @@ pub struct Common {
     pub opacity_percent: u8,
     /// In logical pixels.
     pub grid_spacing: u32,
+    pub theme: Theme,
+    pub hidden: bool,
     pub controller: HWND,
 }
 
@@ -92,7 +91,7 @@ struct Drag {
 }
 
 pub struct FenceWindow {
-    common: Common,
+    common: Cell<Common>,
     /// What gets saved. Kept up to date as the user changes things.
     record: RefCell<Fence>,
     display: Cell<Display>,
@@ -141,7 +140,7 @@ impl FenceWindow {
     pub fn create(record: Fence, common: Common, display: Display, owner: HWND) -> Result<Rc<Self>> {
         let bounds = place_for(&record, &display).bounds(display.area, display.dpi, common.grid_spacing);
         let fence = Rc::new(Self {
-            common,
+            common: Cell::new(common),
             record: RefCell::new(record),
             display: Cell::new(display),
             window: Cell::new(HWND::default()),
@@ -186,9 +185,8 @@ impl FenceWindow {
                 Some(Rc::as_ptr(self).cast()),
             )?;
             let window = self.window.get();
-            let alpha = (u32::from(self.common.opacity_percent) * 255 / 100) as u8;
-            SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA)?;
-            let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // Returns the previous state.
+            self.apply_opacity()?;
+            self.apply_visibility();
             SetWindowPos(
                 window,
                 Some(HWND_BOTTOM),
@@ -198,6 +196,55 @@ impl FenceWindow {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             )
+        }
+    }
+
+    fn apply_opacity(&self) -> Result<()> {
+        let alpha = (u32::from(self.common.get().opacity_percent) * 255 / 100) as u8;
+        // SAFETY: a stale handle only makes this fail.
+        unsafe { SetLayeredWindowAttributes(self.window.get(), COLORREF(0), alpha, LWA_ALPHA) }
+    }
+
+    fn apply_visibility(&self) {
+        let how = if self.common.get().hidden {
+            SW_HIDE
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        // SAFETY: a stale handle only makes this fail. It returns the old state.
+        let _ = unsafe { ShowWindow(self.window.get(), how) };
+    }
+
+    /// Takes over changed settings at once.
+    pub fn settings_changed(&self, common: Common) {
+        let old = self.common.replace(common);
+        if common.hidden != old.hidden {
+            self.apply_visibility();
+        }
+        if common.opacity_percent != old.opacity_percent
+            && let Err(error) = self.apply_opacity()
+        {
+            tracing::warn!("could not change the opacity: {error}");
+        }
+        if common.theme != old.theme {
+            self.apply_colours();
+            self.repaint();
+        }
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.record.borrow_mut().locked = locked;
+    }
+
+    fn palette(&self) -> Palette {
+        self.common.get().theme.palette()
+    }
+
+    fn apply_colours(&self) {
+        if let Some(view) = self.view().filter(|_| self.view_is_ready.get())
+            && let Err(error) = view.apply_colours(self.window.get(), self.palette())
+        {
+            tracing::warn!("could not change the colours: {error}");
         }
     }
 
@@ -250,7 +297,7 @@ impl FenceWindow {
         let settings = self.record.borrow().view.clone();
         let result = view
             .apply(&settings, self.display.get().dpi)
-            .and_then(|()| view.apply_dark(self.window.get()));
+            .and_then(|()| view.apply_colours(self.window.get(), self.palette()));
         if let Err(error) = result {
             tracing::warn!("could not apply the view settings: {error}");
         }
@@ -349,7 +396,7 @@ impl FenceWindow {
     pub fn display_changed(&self, display: Display) {
         self.display.set(display);
         let place = place_for(&self.record.borrow(), &display);
-        self.set_bounds(place.bounds(display.area, display.dpi, self.common.grid_spacing));
+        self.set_bounds(place.bounds(display.area, display.dpi, self.common.get().grid_spacing));
         if let Some(view) = self.view() {
             view.set_area(self.view_area());
         }
@@ -391,7 +438,7 @@ impl FenceWindow {
         let cursor = cursor_position()?;
         // SAFETY: only reads the state of a key.
         let alt_is_down = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) } < 0;
-        let grid_spacing = self.scaled(self.common.grid_spacing);
+        let grid_spacing = self.scaled(self.common.get().grid_spacing);
         self.show_grid(area, grid_spacing);
 
         let spacing = if alt_is_down { 1 } else { grid_spacing };
@@ -460,6 +507,7 @@ impl FenceWindow {
 
     fn paint(&self) {
         let window = self.window.get();
+        let palette = self.palette();
         let area = self.client_area();
         let outline = self.scaled(OUTLINE_WIDTH);
         let inside = RECT {
@@ -478,8 +526,12 @@ impl FenceWindow {
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(window, &mut paint);
-            for (rectangle, colour) in [(area, OUTLINE), (inside, BACKGROUND), (title, TITLE_BACKGROUND)] {
-                let brush = CreateSolidBrush(colour);
+            for (rectangle, colour) in [
+                (area, palette.outline),
+                (inside, palette.background),
+                (title, palette.title_background),
+            ] {
+                let brush = CreateSolidBrush(COLORREF(colour));
                 FillRect(dc, &rectangle, brush);
                 let _ = DeleteObject(brush.into());
             }
@@ -487,7 +539,7 @@ impl FenceWindow {
             let font = self.title_font();
             let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, TITLE_TEXT);
+            SetTextColor(dc, COLORREF(palette.title_text));
             let mut text: Vec<u16> = self.record.borrow().title.encode_utf16().collect();
             let style = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
             DrawTextW(dc, &mut text, &mut self.title_text_area(), style);
@@ -495,6 +547,7 @@ impl FenceWindow {
                 let folder = self.record.borrow().folder.display().to_string();
                 let message =
                     format!("This folder is not available:\n{folder}\n\nIt will appear here when it is back.");
+                SetTextColor(dc, COLORREF(palette.text));
                 let mut text: Vec<u16> = message.encode_utf16().collect();
                 let mut area = self.view_area();
                 area.left += self.scaled(12);
@@ -615,7 +668,7 @@ impl FenceWindow {
     fn tell_controller(&self, message: u32) {
         let window = WPARAM(self.window.get().0 as usize);
         // SAFETY: posting to a window handle is safe even if it has gone.
-        let _ = unsafe { PostMessageW(Some(self.common.controller), message, window, LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.common.get().controller), message, window, LPARAM(0)) };
     }
 
     /// Returns `None` for messages that need the default handling.
@@ -649,18 +702,18 @@ impl FenceWindow {
                 Some(LRESULT(0))
             }
             WM_NCHITTEST => {
-                let point = point_from(lparam);
+                let point = point_from(lparam.0);
                 Some(LRESULT(self.hit_test(point.x, point.y) as isize))
             }
             WM_NCLBUTTONDOWN => {
                 if self.record.borrow().locked {
                     return Some(LRESULT(0));
                 }
-                self.press.set(Some(point_from(lparam)));
+                self.press.set(Some(point_from(lparam.0)));
                 None // The default handling starts the move or resize.
             }
             WM_NCRBUTTONUP => {
-                self.show_menu(point_from(lparam));
+                self.show_menu(point_from(lparam.0));
                 Some(LRESULT(0))
             }
             WM_RENAME_DONE => {
@@ -670,12 +723,13 @@ impl FenceWindow {
             WM_CTLCOLOREDIT => {
                 // The rename box asks for its colours.
                 let dc = HDC(wparam.0 as *mut _);
+                let palette = self.palette();
                 // SAFETY: the device context is valid for this message, and
                 // the stock brush never needs deleting.
                 let brush = unsafe {
-                    SetTextColor(dc, TITLE_TEXT);
-                    SetBkColor(dc, TITLE_BACKGROUND);
-                    SetDCBrushColor(dc, TITLE_BACKGROUND);
+                    SetTextColor(dc, COLORREF(palette.title_text));
+                    SetBkColor(dc, COLORREF(palette.title_background));
+                    SetDCBrushColor(dc, COLORREF(palette.title_background));
                     GetStockObject(DC_BRUSH)
                 };
                 Some(LRESULT(brush.0 as isize))
@@ -726,7 +780,10 @@ impl FenceWindow {
                 unsafe { shell_view::open_id_list(lparam.0 as *mut _) };
                 Some(LRESULT(0))
             }
-            // Alt+F4, or another program asking the window to close.
+            // Alt+F4 on a fence would close every fence, which nobody expects
+            // from the desktop. The tray menu has Exit.
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_CLOSE as usize => Some(LRESULT(0)),
+            // Another program asking Kraal to close.
             WM_CLOSE => {
                 self.tell_controller(WM_EXIT);
                 Some(LRESULT(0))
@@ -816,10 +873,10 @@ fn cursor_position() -> Option<POINT> {
 
 /// Unpacks a mouse position: two signed 16-bit numbers, because displays to the
 /// left of the primary one have negative positions.
-fn point_from(lparam: LPARAM) -> POINT {
+pub fn point_from(packed: isize) -> POINT {
     POINT {
-        x: (lparam.0 as i16).into(),
-        y: ((lparam.0 >> 16) as i16).into(),
+        x: (packed as i16).into(),
+        y: ((packed >> 16) as i16).into(),
     }
 }
 

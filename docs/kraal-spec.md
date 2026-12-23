@@ -67,7 +67,7 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 
 Why: the hard parts are native shell APIs, which this reaches directly. C# would give an easier settings UI, but version 1 has no settings window.
 
-Suggested crates: `windows`, `serde`, `serde_json`, `tray-icon`, `tracing`.
+Suggested crates: `windows`, `serde`, `serde_json`, `tray-icon`, `tracing`. (Milestone 4 calls the Windows tray API directly instead of using `tray-icon`, because the app already has the window and menus it needs.)
 
 ### Approach
 - UI thread is a single-threaded apartment. Call `OleInitialize` so drag and drop works.

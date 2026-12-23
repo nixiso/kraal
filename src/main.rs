@@ -5,17 +5,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod display;
 mod fence_window;
 mod folders;
 mod grid_overlay;
+mod json_file;
 mod layout_storage;
 mod menu;
 mod options;
 mod prompt;
 mod rename_box;
+mod settings;
 mod shell_view;
 mod snapping;
+mod theme;
 mod tray;
 
 fn main() {
@@ -24,7 +28,8 @@ fn main() {
     let result = options::Options::parse(std::env::args().skip(1))
         .and_then(|options| app::run(options).map_err(|error| error.to_string()));
     if let Err(message) = result {
-        tracing::error!("{message}");
+        // Release builds have no console, so the log alone would say nothing.
+        prompt::warn(&format!("Kraal could not start.\n\n{message}"));
         std::process::exit(1);
     }
 }

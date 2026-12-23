@@ -4,28 +4,33 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetShellWindow, KillTimer, MSG,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_KEYFIRST, WM_KEYLAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_KEYFIRST, WM_KEYLAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_POPUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::display::Display;
 use crate::fence_window::{
     self, Common, FenceWindow, WM_ADD_ALL_FOLDERS, WM_CHECK_DISPLAY, WM_EXIT, WM_FENCE_LOST, WM_LINK_FOLDER,
-    WM_NEW_FENCE, WM_REMOVE_FENCE,
+    WM_NEW_FENCE, WM_REMOVE_FENCE, point_from,
 };
-use crate::layout_storage::{self, Fence, LayoutFile, Place, ViewSettings};
+use crate::json_file::{self, Versioned};
+use crate::layout_storage::{Fence, LayoutFile, Place, ViewSettings};
 use crate::options::Options;
+use crate::settings::Settings;
 use crate::snapping::{self, MinimumSize, Rect};
-use crate::{folders, grid_overlay, prompt, shell_view};
+use crate::tray::{self, MenuState, TrayCommand, TrayIcon, WM_TRAY};
+use crate::{autostart, folders, grid_overlay, prompt, shell_view};
 
 const RESTORE_TIMER: usize = 1;
 const RESTORE_INTERVAL_MS: u32 = 500;
@@ -44,7 +49,12 @@ const SMALLEST_NEW_HEIGHT: u32 = 120;
 struct App {
     options: Options,
     layout_path: PathBuf,
+    settings_path: PathBuf,
+    settings: RefCell<Settings>,
+    /// Fences can be hidden for a while. Not saved: they are back next time.
+    hidden: Cell<bool>,
     controller: HWND,
+    tray_icon: RefCell<Option<TrayIcon>>,
     taskbar_created: u32,
     display: Cell<Display>,
     fences: RefCell<Vec<Rc<FenceWindow>>>,
@@ -83,16 +93,13 @@ fn run_with_ole(options: Options) -> Result<()> {
     }
 
     let layout_path = options.data_folder.join("layout.json");
-    let layout = match layout_storage::load(&layout_path) {
-        Ok(layout) => layout,
-        Err(error) => {
-            // Going on would mean starting again with no fences.
-            prompt::warn(&format!(
-                "Kraal could not read its layout, so it has not started. The file has not been changed.\n\n{}\n\n{error}",
-                layout_path.display()
-            ));
-            return Ok(());
-        }
+    let settings_path = options.data_folder.join("settings.json");
+    let is_first_run = !layout_path.exists();
+    let Some(layout) = load_or_explain::<LayoutFile>(&layout_path) else {
+        return Ok(());
+    };
+    let Some(settings) = load_or_explain::<Settings>(&settings_path) else {
+        return Ok(());
     };
     tracing::info!("{} fences in {}", layout.fences.len(), layout_path.display());
 
@@ -106,7 +113,11 @@ fn run_with_ole(options: Options) -> Result<()> {
         display: Cell::new(Display::current(options.pretend_dpi)?),
         options,
         layout_path,
+        settings_path,
+        settings: RefCell::new(settings.within_limits()),
+        hidden: Cell::new(false),
         controller,
+        tray_icon: RefCell::new(None),
         taskbar_created,
         fences: RefCell::new(Vec::new()),
         waiting: RefCell::new(layout.fences.clone()),
@@ -117,23 +128,41 @@ fn run_with_ole(options: Options) -> Result<()> {
     }));
     APP.set(Some(app));
 
-    if app.waiting.borrow().is_empty() {
-        app.new_fence();
-        if app.fences.borrow().is_empty() {
-            return Ok(()); // Cancelled. Without a fence there is nothing to show.
-        }
-    } else if let Err(error) = app.show_waiting() {
+    let icon_size = snapping::scale(16, app.display.get().dpi);
+    *app.tray_icon.borrow_mut() = Some(TrayIcon::new(controller, icon_size)?);
+
+    if let Err(error) = app.show_waiting() {
         // Normal when Windows starts Kraal before the desktop exists.
         tracing::info!("waiting for the desktop: {error}");
         app.schedule_restore();
     }
     // SAFETY: the controller window belongs to this thread.
     unsafe { SetTimer(Some(controller), WATCH_TIMER, WATCH_INTERVAL_MS, None) };
+    if is_first_run {
+        app.new_fence();
+    }
 
     app.run_message_loop();
     app.save();
     app.close_all();
+    let tray_icon = app.tray_icon.take();
+    drop(tray_icon);
     Ok(())
+}
+
+/// Going on after a failure would mean starting again from nothing, so the
+/// caller stops instead.
+fn load_or_explain<T: Versioned>(path: &Path) -> Option<T> {
+    match json_file::load(path) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            prompt::warn(&format!(
+                "Kraal could not read one of its files, so it has not started. The file has not been changed.\n\n{}\n\n{error}",
+                path.display()
+            ));
+            None
+        }
+    }
 }
 
 impl App {
@@ -143,16 +172,91 @@ impl App {
         self.fences.borrow().clone()
     }
 
+    fn common(&self) -> Common {
+        let settings = self.settings.borrow();
+        Common {
+            opacity_percent: settings.opacity_percent,
+            grid_spacing: settings.grid_spacing,
+            theme: settings.theme,
+            hidden: self.hidden.get(),
+            controller: self.controller,
+        }
+    }
+
+    /// Changes the settings, applies them to every fence, and saves them.
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings.borrow_mut());
+        self.update_fences();
+        let settings = self.settings.borrow().clone();
+        if let Err(error) = json_file::save(&self.settings_path, &settings) {
+            prompt::warn(&format!("Could not save the settings.\n\n{error}"));
+        }
+    }
+
+    fn update_fences(&self) {
+        for fence in self.fences() {
+            fence.settings_changed(self.common());
+        }
+    }
+
+    fn set_hidden(&self, hidden: bool) {
+        self.hidden.set(hidden);
+        self.update_fences();
+    }
+
+    fn show_tray_menu(&self, at: POINT) {
+        let fences = self.fences();
+        let settings = self.settings.borrow().clone();
+        let state = MenuState {
+            settings: &settings,
+            has_fences: !fences.is_empty(),
+            all_locked: fences.iter().all(|fence| fence.record().locked),
+            hidden: self.hidden.get(),
+            starts_with_windows: autostart::is_on(&self.options.startup_name),
+        };
+        let command = match tray::show_menu(self.controller, at, &state) {
+            Ok(Some(command)) => command,
+            Ok(None) => return,
+            Err(error) => return tracing::warn!("could not show the tray menu: {error}"),
+        };
+        tracing::info!("tray command: {command:?}");
+        match command {
+            TrayCommand::NewFence => self.new_fence(),
+            TrayCommand::LinkFolder => self.link_folder(),
+            TrayCommand::AddAllFolders => self.add_all_folders(),
+            TrayCommand::LockAll(locked) => {
+                // Asked for again: Explorer may have restarted during the menu.
+                for fence in self.fences() {
+                    fence.set_locked(locked);
+                }
+                self.save();
+            }
+            TrayCommand::HideAll(hidden) => self.set_hidden(hidden),
+            TrayCommand::ChooseDefaultFolder => self.ask(|| {
+                if let Some(folder) = prompt::pick_folder("Choose where new fences get their folders") {
+                    self.change_settings(|settings| settings.default_folder = folder);
+                }
+            }),
+            TrayCommand::Theme(theme) => self.change_settings(|settings| settings.theme = theme),
+            TrayCommand::Opacity(percent) => self.change_settings(|settings| settings.opacity_percent = percent),
+            TrayCommand::GridSpacing(spacing) => self.change_settings(|settings| settings.grid_spacing = spacing),
+            TrayCommand::StartWithWindows(on) => {
+                if let Err(error) = autostart::set(&self.options.startup_name, on) {
+                    prompt::warn(&format!(
+                        "Could not change whether Kraal starts with Windows.\n\n{error}"
+                    ));
+                }
+            }
+            // SAFETY: only ends this thread's message loop.
+            TrayCommand::Exit => unsafe { PostQuitMessage(0) },
+        }
+    }
+
     fn create_fence(&self, record: Fence) -> Result<()> {
         let owner = self
             .desktop_window()
             .ok_or_else(|| Error::new(E_FAIL, "there is no desktop window yet"))?;
-        let common = Common {
-            opacity_percent: self.options.opacity_percent,
-            grid_spacing: self.options.grid_spacing,
-            controller: self.controller,
-        };
-        let fence = FenceWindow::create(record, common, self.display.get(), owner)?;
+        let fence = FenceWindow::create(record, self.common(), self.display.get(), owner)?;
         self.fences.borrow_mut().push(fence);
         Ok(())
     }
@@ -181,7 +285,8 @@ impl App {
     fn new_fence(&self) {
         self.ask(|| {
             while let Some(name) = prompt::ask_name() {
-                match folders::create(&self.options.default_folder, &name) {
+                let default_folder = self.settings.borrow().default_folder.clone();
+                match folders::create(&default_folder, &name) {
                     Ok(folder) => return self.add(vec![folder]),
                     Err(problem) => prompt::warn(&problem),
                 }
@@ -191,7 +296,7 @@ impl App {
 
     fn link_folder(&self) {
         self.ask(|| {
-            if let Some(folder) = prompt::pick_folder() {
+            if let Some(folder) = prompt::pick_folder("Choose a folder to show in a new fence") {
                 self.add(vec![folder]);
             }
         });
@@ -207,10 +312,10 @@ impl App {
 
     /// Offers a fence for each folder in the default folder that has none.
     fn add_all_folders(&self) {
-        let default_folder = &self.options.default_folder;
+        let default_folder = self.settings.borrow().default_folder.clone();
         let shown: Vec<PathBuf> = self.fences().iter().map(|fence| fence.record().folder).collect();
         self.ask(|| {
-            let folders = match folders::without_fence(default_folder, &shown) {
+            let folders = match folders::without_fence(&default_folder, &shown) {
                 Ok(folders) => folders,
                 Err(error) => {
                     return prompt::warn(&format!("Could not read {}.\n\n{error}", default_folder.display()));
@@ -241,6 +346,7 @@ impl App {
 
     /// Adds a fence for each folder, in free places.
     fn add(&self, folders: Vec<PathBuf>) {
+        self.set_hidden(false); // Or the new fence would seem to be missing.
         let display = self.display.get();
         let taken: Vec<Rect> = self.fences().iter().map(|fence| fence.bounds()).collect();
         let scaled = |logical| snapping::scale(logical, display.dpi);
@@ -254,7 +360,7 @@ impl App {
             (scaled(fence_window::WIDTH), scaled(fence_window::HEIGHT)),
             smallest,
             display.area,
-            scaled(self.options.grid_spacing),
+            scaled(self.settings.borrow().grid_spacing),
         );
         for (folder, bounds) in folders.into_iter().zip(spots) {
             let place = Place::new(bounds, display.area, display.dpi);
@@ -290,10 +396,6 @@ impl App {
                 let fence = self.fences.borrow_mut().remove(position);
                 fence.close();
                 self.save();
-                if self.fences.borrow().is_empty() {
-                    // SAFETY: only ends this thread's message loop.
-                    unsafe { PostQuitMessage(0) };
-                }
             }
         });
     }
@@ -313,7 +415,7 @@ impl App {
         if layout == *self.saved.borrow() {
             return;
         }
-        match layout_storage::save(&self.layout_path, &layout) {
+        match json_file::save(&self.layout_path, &layout) {
             Ok(()) => {
                 tracing::info!("layout saved");
                 *self.saved.borrow_mut() = layout;
@@ -450,6 +552,14 @@ fn create_controller() -> Result<HWND> {
 unsafe extern "system" fn controller_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(app) = APP.get() {
         match message {
+            WM_TRAY => {
+                // Left click, right click, and Enter or the menu key when the
+                // icon was reached with the keyboard.
+                let event = lparam.0 as u32 & 0xFFFF;
+                if [NIN_SELECT, NIN_SELECT | NINF_KEY, WM_CONTEXTMENU].contains(&event) {
+                    app.show_tray_menu(point_from(wparam.0 as isize));
+                }
+            }
             WM_NEW_FENCE => app.new_fence(),
             WM_LINK_FOLDER => app.link_folder(),
             WM_ADD_ALL_FOLDERS => app.add_all_folders(),
@@ -466,6 +576,9 @@ unsafe extern "system" fn controller_procedure(window: HWND, message: u32, wpara
             WM_ENDSESSION if wparam.0 != 0 => app.save(), // Windows is shutting down.
             _ if message == app.taskbar_created => {
                 tracing::info!("Explorer restarted (TaskbarCreated)");
+                if let Some(tray_icon) = app.tray_icon.borrow().as_ref() {
+                    tray_icon.show();
+                }
                 app.schedule_restore();
             }
             _ => {}

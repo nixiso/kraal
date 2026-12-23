@@ -28,16 +28,13 @@ use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result
 
 use crate::layout_storage::{Column, DATE_MODIFIED, NAME, SIZE, Sort, TYPE, ViewMode, ViewSettings};
 use crate::snapping::rescale;
+use crate::theme::Palette;
 
 /// Posted to the fence when the user opens a folder. `lparam` is an item ID
 /// list that the receiver passes to [`open_in_explorer`].
 pub const WM_OPEN_FOLDER: u32 = WM_APP + 1;
 /// Posted to the fence when the view's windows exist and can be themed.
 pub const WM_VIEW_READY: u32 = WM_APP + 2;
-
-pub const BACKGROUND: COLORREF = COLORREF(0x001c_1c1c);
-const TEXT: COLORREF = COLORREF(0x00f0_f0f0);
-const SUBTEXT: COLORREF = COLORREF(0x00a0_a0a0);
 
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`: tells the browser not to navigate.
 const CANCELLED: HRESULT = HRESULT(0x8007_04C7_u32 as i32);
@@ -118,24 +115,25 @@ impl ShellView {
         unsafe { (input.vtable().TranslateAcceleratorIO)(input.as_raw(), message) == S_OK }
     }
 
-    /// Darkens the list and its column header. Needed again when the view
+    /// Colours the list and its column header. Needed again when the view
     /// changes to details, because that creates the header.
-    pub fn apply_dark(&self, fence: HWND) -> Result<()> {
-        // SAFETY: the browser is alive, and the strings are static.
+    pub fn apply_colours(&self, fence: HWND, palette: Palette) -> Result<()> {
+        // SAFETY: the browser is alive, the strings are static, and `palette`
+        // outlives EnumChildWindows, which finishes before it returns.
         unsafe {
             let visual: IVisualProperties = self.browser.GetCurrentView()?;
             for (part, colour) in [
-                (VPCF_BACKGROUND, BACKGROUND),
-                (VPCF_TEXT, TEXT),
-                (VPCF_SUBTEXT, SUBTEXT),
-                (VPCF_TEXTBACKGROUND, BACKGROUND),
-                (VPCF_SORTCOLUMN, BACKGROUND),
+                (VPCF_BACKGROUND, palette.background),
+                (VPCF_TEXT, palette.text),
+                (VPCF_SUBTEXT, palette.subtext),
+                (VPCF_TEXTBACKGROUND, palette.background),
+                (VPCF_SORTCOLUMN, palette.background),
             ] {
-                visual.SetColor(part, colour)?;
+                visual.SetColor(part, COLORREF(colour))?;
             }
-            visual.SetTheme(w!("DarkMode_Explorer"), PCWSTR::null())?;
+            visual.SetTheme(list_theme(&palette), PCWSTR::null())?;
             // The return value carries no information for this function.
-            let _ = EnumChildWindows(Some(fence), Some(theme_child), LPARAM(0));
+            let _ = EnumChildWindows(Some(fence), Some(colour_child), LPARAM(&raw const palette as isize));
         }
         Ok(())
     }
@@ -305,25 +303,34 @@ pub fn is_inside(fence: HWND, window: HWND) -> bool {
     unsafe { IsChild(fence, window).as_bool() }
 }
 
-unsafe extern "system" fn theme_child(window: HWND, _: LPARAM) -> BOOL {
+/// Scroll bars, selection and so on.
+fn list_theme(palette: &Palette) -> PCWSTR {
+    if palette.is_dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    }
+}
+
+unsafe extern "system" fn colour_child(window: HWND, lparam: LPARAM) -> BOOL {
     let mut buffer = [0u16; 64];
-    // SAFETY: the system passes a live child window, and the buffer is local.
+    // SAFETY: the system passes a live child window, the buffer is local, and
+    // `apply_colours` passes a pointer to a live palette.
     unsafe {
+        let palette = &*(lparam.0 as *const Palette);
         let length = GetClassNameW(window, &mut buffer) as usize;
-        let class = String::from_utf16_lossy(&buffer[..length]);
-        // List and header controls use different dark theme classes.
-        let theme = if class == "SysHeader32" {
-            w!("DarkMode_ItemsView")
-        } else {
-            w!("DarkMode_Explorer")
+        let is_header = String::from_utf16_lossy(&buffer[..length]) == "SysHeader32";
+        let theme = match (is_header, palette.is_dark) {
+            (true, true) => w!("DarkMode_ItemsView"),
+            (true, false) => w!("ItemsView"),
+            (false, _) => list_theme(palette),
         };
-        let _ = SetWindowTheme(window, theme, PCWSTR::null()); // Without it, only scroll bars stay light.
-        if class == "SysHeader32"
-            && let Ok(list) = GetParent(window)
-        {
+        let _ = SetWindowTheme(window, theme, PCWSTR::null()); // Without it, only scroll bars look wrong.
+        if is_header && let Ok(list) = GetParent(window) {
             // The dark header theme leaves the text black. The header asks its
-            // parent for colours, so the list is where to answer.
-            let _ = SetWindowSubclass(list, Some(list_procedure), 1, 0);
+            // parent for colours, so the list is where to answer. Adding the
+            // same procedure again only replaces the colour.
+            let _ = SetWindowSubclass(list, Some(list_procedure), 1, palette.text as usize);
         }
     }
     BOOL(1) // Keep enumerating.
@@ -336,7 +343,7 @@ unsafe extern "system" fn list_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    _: usize,
+    text_colour: usize,
 ) -> LRESULT {
     // SAFETY: WM_NOTIFY carries an NMHDR, and for NM_CUSTOMDRAW from a header
     // that is the start of an NMCUSTOMDRAW. Everything else is passed on as is.
@@ -347,7 +354,7 @@ unsafe extern "system" fn list_procedure(
                 return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
             }
             if draw.dwDrawStage == CDDS_ITEMPREPAINT {
-                SetTextColor(draw.hdc, TEXT);
+                SetTextColor(draw.hdc, COLORREF(text_colour as u32));
                 return LRESULT(CDRF_NEWFONT as isize);
             }
         }

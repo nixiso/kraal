@@ -1,4 +1,4 @@
-//! The menu shown when a fence's title bar is right-clicked.
+//! Popup menus, and the one shown when a fence's title bar is right-clicked.
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -35,7 +35,7 @@ const VIEWS: [(&str, ViewMode, i32); 7] = [
 ];
 
 /// Destroys the menu, and any submenu attached to it, when dropped.
-struct Menu(HMENU);
+pub struct Menu(HMENU);
 
 impl Drop for Menu {
     fn drop(&mut self) {
@@ -44,20 +44,42 @@ impl Drop for Menu {
     }
 }
 
-/// Item numbers are positions in `commands`, plus one: 0 means "nothing chosen".
-struct Builder {
-    commands: Vec<Command>,
+/// Remembers which command each item stands for. Item numbers are positions in
+/// `commands`, plus one: 0 means "nothing chosen".
+pub struct Builder<C> {
+    commands: Vec<C>,
 }
 
-impl Builder {
-    fn item(&mut self, menu: &Menu, text: &str, checked: bool, command: Command) -> Result<()> {
+impl<C: Copy> Builder<C> {
+    pub fn new() -> Self {
+        Self { commands: Vec::new() }
+    }
+
+    pub fn item(&mut self, menu: &Menu, text: &str, checked: bool, command: C) -> Result<()> {
         self.commands.push(command);
         let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
         append(menu, flags, self.commands.len(), text)
     }
+
+    /// Shows the menu and waits for a choice.
+    pub fn choose(&self, menu: &Menu, window: HWND, at: POINT) -> Option<C> {
+        // SAFETY: the menu and window are alive. The menu only closes on an
+        // outside click if its window is in front, and the WM_NULL afterwards
+        // is the documented way to make the next menu behave.
+        let chosen = unsafe {
+            let _ = SetForegroundWindow(window);
+            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+            let chosen = TrackPopupMenu(menu.0, flags, at.x, at.y, None, window, None);
+            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+            chosen.0 as usize
+        };
+        chosen
+            .checked_sub(1)
+            .and_then(|index| self.commands.get(index).copied())
+    }
 }
 
-fn new_menu() -> Result<Menu> {
+pub fn new_menu() -> Result<Menu> {
     // SAFETY: no arguments, and the result is owned by `Menu`.
     unsafe { CreatePopupMenu() }.map(Menu)
 }
@@ -67,20 +89,20 @@ fn append(menu: &Menu, flags: MENU_ITEM_FLAGS, id: usize, text: &str) -> Result<
     unsafe { AppendMenuW(menu.0, flags, id, &HSTRING::from(text)) }
 }
 
-fn separator(menu: &Menu) -> Result<()> {
+pub fn separator(menu: &Menu) -> Result<()> {
     // SAFETY: the menu is alive, and separators have no text.
     unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()) }
 }
 
-fn submenu(menu: &Menu, text: &str, child: Menu) -> Result<()> {
+pub fn submenu(menu: &Menu, text: &str, child: Menu) -> Result<()> {
     append(menu, MF_POPUP, child.0.0 as usize, text)?;
     std::mem::forget(child); // The parent menu owns it now.
     Ok(())
 }
 
-/// Shows the menu and waits for a choice.
+/// Shows a fence's menu and waits for a choice.
 pub fn show(window: HWND, at: POINT, fence: &Fence) -> Result<Option<Command>> {
-    let mut builder = Builder { commands: Vec::new() };
+    let mut builder = Builder::new();
     let menu = new_menu()?;
 
     let view = new_menu()?;
@@ -119,16 +141,5 @@ pub fn show(window: HWND, at: POINT, fence: &Fence) -> Result<Option<Command>> {
     separator(&menu)?;
     builder.item(&menu, "Exit Kraal", false, Command::Exit)?;
 
-    // SAFETY: the menu and window are alive. The menu only closes on an outside
-    // click if its window is in front, and the WM_NULL afterwards is the
-    // documented way to make the next menu behave.
-    let chosen = unsafe {
-        let _ = SetForegroundWindow(window);
-        let chosen = TrackPopupMenu(menu.0, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, window, None);
-        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
-        chosen.0 as usize
-    };
-    Ok(chosen
-        .checked_sub(1)
-        .and_then(|index| builder.commands.get(index).copied()))
+    Ok(builder.choose(&menu, window, at))
 }

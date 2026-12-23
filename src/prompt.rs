@@ -151,14 +151,14 @@ fn push_text(words: &mut Vec<u16>, text: &str) {
 }
 
 /// Lets the user pick an existing folder. `None` means cancelled.
-pub fn pick_folder() -> Option<std::path::PathBuf> {
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     // SAFETY: COM is initialised on this thread. The returned string is copied
     // before it is freed with the matching function.
     let picked: Result<String> = unsafe {
         (|| {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-            dialog.SetTitle(w!("Choose a folder to show in a new fence"))?;
+            dialog.SetTitle(&HSTRING::from(title))?;
             dialog.Show(None)?;
             let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let text = path.to_string();
