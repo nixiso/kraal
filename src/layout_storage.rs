@@ -1,6 +1,4 @@
-//! Reads and writes fence layouts as JSON, free of Win32 calls.
-//! Wired to the app in milestone 3.
-#![allow(dead_code)] // Only the unit tests use this module until milestone 3.
+//! Reads and writes the fences as JSON, free of Win32 calls.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -9,20 +7,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::snapping::{self, Rect};
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LayoutFile {
     pub schema_version: u32,
-    /// Fences for each primary display resolution, keyed like `1920x1080`.
-    pub layouts: BTreeMap<String, Vec<Fence>>,
+    pub fences: Vec<Fence>,
 }
 
 impl Default for LayoutFile {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            layouts: BTreeMap::new(),
+            fences: Vec::new(),
         }
     }
 }
@@ -31,11 +30,123 @@ impl Default for LayoutFile {
 pub struct Fence {
     pub title: String,
     pub folder: PathBuf,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub view: ViewSettings,
+    /// One position for each primary display resolution, keyed like `1920x1080`.
+    pub places: BTreeMap<String, Place>,
+}
+
+/// A position in physical pixels, measured from the work area's top left
+/// corner. Keeping the DPI it was made at means that nothing is rounded unless
+/// the scaling really is different.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
-    pub locked: bool,
+    pub dpi: u32,
+}
+
+impl Place {
+    pub fn new(bounds: Rect, area: Rect, dpi: u32) -> Self {
+        Self {
+            left: bounds.left - area.left,
+            top: bounds.top - area.top,
+            width: bounds.width(),
+            height: bounds.height(),
+            dpi,
+        }
+    }
+
+    /// Where this puts a fence now. It is always inside `area`. If it was on the
+    /// grid when it was saved, it is on the grid at the new scaling too.
+    pub fn bounds(self, area: Rect, dpi: u32, grid_spacing: u32) -> Rect {
+        let edges = [self.left, self.top, self.left + self.width, self.top + self.height];
+        let old_spacing = snapping::scale(grid_spacing, self.dpi);
+        let was_on_grid = edges.iter().all(|edge| edge % old_spacing == 0);
+        let [left, top, right, bottom] = edges.map(|edge| snapping::rescale(edge, self.dpi, dpi));
+        let bounds = Rect {
+            left: area.left + left,
+            top: area.top + top,
+            right: area.left + right,
+            bottom: area.top + bottom,
+        };
+        let spacing = if was_on_grid {
+            snapping::scale(grid_spacing, dpi)
+        } else {
+            1
+        };
+        snapping::fit(bounds, area, spacing)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    Icons,
+    SmallIcons,
+    List,
+    Details,
+    Tiles,
+    Content,
+}
+
+/// How a fence shows its files.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewSettings {
+    pub mode: ViewMode,
+    /// Only used by the `icons` mode: 48, 96 and 256 are the usual sizes.
+    pub icon_size: i32,
+    /// The first entry matters most.
+    pub sort: Vec<Sort>,
+    /// Details view columns, from left to right.
+    pub columns: Vec<Column>,
+}
+
+/// `property` is one of the names in this module, or a Windows property key
+/// written as `format-id/number`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sort {
+    pub property: String,
+    pub ascending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub property: String,
+    /// In logical pixels.
+    pub width: i32,
+}
+
+pub const NAME: &str = "name";
+pub const DATE_MODIFIED: &str = "date_modified";
+pub const TYPE: &str = "type";
+pub const SIZE: &str = "size";
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        let column = |property: &str, width| Column {
+            property: property.to_owned(),
+            width,
+        };
+        Self {
+            mode: ViewMode::Icons,
+            icon_size: 48,
+            sort: vec![Sort {
+                property: NAME.to_owned(),
+                ascending: true,
+            }],
+            columns: vec![
+                column(NAME, 200),
+                column(DATE_MODIFIED, 130),
+                column(TYPE, 120),
+                column(SIZE, 80),
+            ],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -45,6 +156,16 @@ pub enum StorageError {
     Unreadable(String),
     /// Written by a newer Kraal, so it must be left alone.
     NewerSchema(u32),
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Unreadable(why) => write!(f, "the file is damaged ({why})"),
+            Self::NewerSchema(version) => write!(f, "the file is from a newer version of Kraal (format {version})"),
+        }
+    }
 }
 
 impl From<io::Error> for StorageError {
@@ -137,19 +258,65 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    const AREA: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1032,
+    };
+
     fn sample(title: &str) -> LayoutFile {
-        let fence = Fence {
-            title: title.into(),
-            folder: r"C:\Example".into(),
-            left: 20,
-            top: 40,
+        let place = Place {
+            left: 40,
+            top: 80,
             width: 400,
-            height: 300,
-            locked: false,
+            height: 320,
+            dpi: 96,
         };
         LayoutFile {
-            layouts: BTreeMap::from([("1920x1080".into(), vec![fence])]),
+            fences: vec![Fence {
+                title: title.into(),
+                folder: r"C:\Example".into(),
+                locked: true,
+                view: ViewSettings::default(),
+                places: BTreeMap::from([("1920x1080".into(), place)]),
+            }],
             ..LayoutFile::default()
+        }
+    }
+
+    #[test]
+    fn a_place_survives_a_change_of_scaling_and_back() {
+        let bounds = Rect {
+            left: 1360,
+            top: 40,
+            right: 1880,
+            bottom: 400,
+        };
+        let place = Place::new(bounds, AREA, 96);
+        // At 150% it no longer fits where it was, so it moves inside.
+        let larger = place.bounds(AREA, 144, 40);
+        assert_eq!((larger.width(), larger.height()), (780, 540));
+        assert!(larger.right <= AREA.right);
+        assert!(
+            [larger.left, larger.top, larger.right]
+                .iter()
+                .all(|edge| edge % 60 == 0)
+        );
+        // The saved place has not changed, so going back restores it exactly.
+        assert_eq!(place.bounds(AREA, 96, 40), bounds);
+    }
+
+    #[test]
+    fn a_place_off_the_grid_stays_exactly_there() {
+        for dpi in [96, 120, 144, 168] {
+            let bounds = Rect {
+                left: 33,
+                top: 47,
+                right: 501,
+                bottom: 333,
+            };
+            assert_eq!(Place::new(bounds, AREA, dpi).bounds(AREA, dpi, 40), bounds);
         }
     }
 

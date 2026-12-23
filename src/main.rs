@@ -1,5 +1,5 @@
 //! Kraal shows folders as translucent panels on the desktop.
-//! See `docs/kraal-spec.md`. So far: one fence, one test folder.
+//! See `docs/kraal-spec.md`.
 
 // Release builds have no console. Debug builds keep it, for the log.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -7,12 +7,15 @@
 mod app;
 mod display;
 mod fence_window;
+mod folders;
 mod grid_overlay;
 mod layout_storage;
+mod menu;
 mod options;
+mod prompt;
+mod rename_box;
 mod shell_view;
 mod snapping;
-mod test_folder;
 mod tray;
 
 fn main() {

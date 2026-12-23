@@ -37,6 +37,13 @@ pub fn scale(logical: u32, dpi: u32) -> i32 {
     i32::try_from(physical).unwrap_or(i32::MAX).max(1)
 }
 
+/// Converts a length in physical pixels from one DPI to another.
+pub fn rescale(value: i32, from_dpi: u32, to_dpi: u32) -> i32 {
+    let (from, to) = (i64::from(from_dpi.max(1)), i64::from(to_dpi));
+    let converted = (i64::from(value) * to * 2 + from).div_euclid(from * 2);
+    i32::try_from(converted).unwrap_or(i32::MAX)
+}
+
 /// Rounds `value` to the nearest grid line. Lines start at `origin`.
 pub fn snap(value: i32, origin: i32, spacing: i32) -> i32 {
     origin + (value - origin + spacing / 2).div_euclid(spacing) * spacing
@@ -115,6 +122,33 @@ pub fn fit(rect: Rect, area: Rect, spacing: i32) -> Rect {
         ..rect
     };
     snap_move(sized, area, spacing)
+}
+
+/// Finds room for a new fence, looking down each column from the right. If the
+/// area is full, returns the top right corner.
+pub fn free_spot(taken: &[Rect], width: i32, height: i32, area: Rect, spacing: i32) -> Rect {
+    let at = |left, top| Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    let overlaps = |a: Rect, b: &Rect| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    // One empty grid cell is left around the outside.
+    let corner = snap_move(at(area.right - width - spacing, area.top + spacing), area, spacing);
+    let mut left = corner.left;
+    while left >= area.left {
+        let mut top = corner.top;
+        while top + height <= area.bottom {
+            let candidate = at(left, top);
+            if !taken.iter().any(|fence| overlaps(candidate, fence)) {
+                return candidate;
+            }
+            top += spacing;
+        }
+        left -= spacing;
+    }
+    corner
 }
 
 /// Shifts the whole rectangle.
@@ -196,6 +230,25 @@ mod tests {
         assert_eq!(scale(20, 144), 30);
         assert_eq!(scale(5, 120), 6);
         assert_eq!(scale(0, 96), 1);
+    }
+
+    #[test]
+    fn lengths_convert_between_scalings() {
+        assert_eq!(rescale(40, 96, 144), 60);
+        assert_eq!(rescale(-40, 96, 144), -60);
+        assert_eq!(rescale(60, 144, 96), 40);
+        assert_eq!(rescale(333, 120, 120), 333);
+    }
+
+    #[test]
+    fn new_fences_do_not_cover_others() {
+        let first = free_spot(&[], 520, 360, AREA, 40);
+        assert_eq!(first, rect(1360, 40, 1880, 400));
+        let second = free_spot(&[first], 520, 360, AREA, 40);
+        assert_eq!(second, rect(1360, 400, 1880, 760));
+        let third = free_spot(&[first, second], 520, 360, AREA, 40);
+        assert_eq!(third, rect(840, 40, 1360, 400));
+        assert_eq!(free_spot(&[AREA], 520, 360, AREA, 40), first);
     }
 
     #[test]

@@ -48,7 +48,7 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 
 ### Snap to grid
 - Position and size snap while moving and resizing.
-- Default spacing 20 logical pixels, adjustable, scaled by the display's DPI.
+- Default spacing 40 logical pixels, adjustable, scaled by the display's DPI.
 - Faint grid shown only while moving or resizing.
 - Holding Alt suspends snapping.
 - Fences stay inside the primary display's work area.
@@ -58,7 +58,7 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 - Settings submenu: default folder, theme, opacity, grid spacing, start with Windows. No separate settings window in version 1.
 - Fence title-bar right-click: view, sort, rename, lock, open folder, remove.
 - Store settings and layouts as readable JSON in `%APPDATA%\Kraal`, with a schema version. Write atomically. Keep a backup, and never overwrite an unreadable file with defaults.
-- Keep a separate layout per primary display resolution.
+- Keep a separate position and size for each fence per primary display resolution. The fences themselves are shared, so adding or removing one applies everywhere.
 - Single instance. Start with Windows is off by default.
 
 ## 3. Technology

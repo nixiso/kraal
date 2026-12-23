@@ -1,50 +1,62 @@
 //! The framed, translucent window around a shell view.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DC_BRUSH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HDC, HFONT, InvalidateRect,
+    PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HTLEFT, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA, LoadCursorW,
-    NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SC_CLOSE, SPI_GETNONCLIENTMETRICS, SPI_SETWORKAREA,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, HTBORDER, HTCAPTION, HTCLIENT, HTLEFT, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA,
+    LoadCursorW, NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WINDOWPOS, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+    WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, Result, w};
 
-use crate::display;
+use crate::display::Display;
 use crate::grid_overlay::GridOverlay;
-use crate::options::{Dark, List, View};
+use crate::layout_storage::{Fence, Place, Sort, ViewMode, ViewSettings};
+use crate::menu::{self, Command};
+use crate::rename_box::{RenameBox, WM_RENAME_DONE};
 use crate::shell_view::{self, BACKGROUND, ShellView, WM_OPEN_FOLDER, WM_VIEW_READY};
 use crate::snapping::{self, Edges, MinimumSize, Rect, scale};
 
-/// Sent to the app's controller window when the user closes the fence.
-pub const WM_FENCE_CLOSED: u32 = WM_APP + 10;
-/// Sent to the controller when something else destroyed the fence.
-pub const WM_FENCE_LOST: u32 = WM_APP + 11;
+// Messages to the app's controller window. `wparam` is the fence's window.
+/// Something else destroyed the fence.
+pub const WM_FENCE_LOST: u32 = WM_APP + 10;
+/// The user asked to remove this fence.
+pub const WM_REMOVE_FENCE: u32 = WM_APP + 11;
+/// The user asked for another fence, in a new folder.
+pub const WM_NEW_FENCE: u32 = WM_APP + 12;
+/// The user asked for another fence, showing an existing folder.
+pub const WM_LINK_FOLDER: u32 = WM_APP + 13;
+/// The user asked to exit.
+pub const WM_EXIT: u32 = WM_APP + 14;
+/// The display may have changed.
+pub const WM_CHECK_DISPLAY: u32 = WM_APP + 15;
+
+/// Posted to the fence by its folder check. `wparam` is 1 if the folder exists.
+const WM_FOLDER_CHECKED: u32 = WM_APP + 4;
 
 const OUTLINE: COLORREF = COLORREF(0x0060_6060);
 const TITLE_BACKGROUND: COLORREF = COLORREF(0x002d_2d2d);
 const TITLE_TEXT: COLORREF = COLORREF(0x00f0_f0f0);
 
 // Sizes in logical pixels.
-const WIDTH: u32 = 520;
-const HEIGHT: u32 = 360;
-const MARGIN: u32 = 40;
+pub const WIDTH: u32 = 520;
+pub const HEIGHT: u32 = 360;
 const TITLE_HEIGHT: u32 = 28;
 const OUTLINE_WIDTH: u32 = 1;
 /// How far from the edge the mouse can grab the fence to resize it.
@@ -53,21 +65,21 @@ const CORNER_GRIP: u32 = 16;
 const MINIMUM_WIDTH: u32 = 120;
 const MINIMUM_HEIGHT: u32 = 80;
 
-#[derive(Clone)]
-pub struct FenceSettings {
-    pub title: String,
-    pub folder: PathBuf,
-    pub view: View,
-    pub dark: Dark,
-    pub list: List,
+/// The same for every fence.
+#[derive(Clone, Copy)]
+pub struct Common {
     pub opacity_percent: u8,
-    pub controller: HWND,
     /// In logical pixels.
     pub grid_spacing: u32,
-    /// Test aid: use this DPI in place of the display's.
-    pub pretend_dpi: Option<u32>,
-    /// `None` means the default position.
-    pub bounds: Option<Rect>,
+    pub controller: HWND,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FolderState {
+    /// Not known yet. Lasts for a moment after the fence appears.
+    Checking,
+    Available,
+    Unavailable,
 }
 
 /// What a move or resize started from.
@@ -78,20 +90,27 @@ struct Drag {
 }
 
 pub struct FenceWindow {
-    settings: FenceSettings,
+    common: Common,
+    /// What gets saved. Kept up to date as the user changes things.
+    record: RefCell<Fence>,
+    display: Cell<Display>,
     /// Null once the window has been destroyed.
     window: Cell<HWND>,
     /// `Rc` so that a call into the view never holds a borrow: the view sends
     /// messages back to this window while it works.
     view: RefCell<Option<Rc<ShellView>>>,
+    /// True once the saved view settings have been applied to `view`.
+    view_is_ready: Cell<bool>,
+    folder_state: Cell<FolderState>,
+    check_is_running: Cell<bool>,
     closing: Cell<bool>,
-    /// The last known position. Kept after the window has been destroyed.
     bounds: Cell<Rect>,
     /// Set while the user is moving or resizing the fence.
     drag: Cell<Option<Drag>>,
     /// Where the mouse button went down on the title bar or a border.
     press: Cell<Option<POINT>>,
     grid: RefCell<Option<GridOverlay>>,
+    rename_box: RefCell<Option<RenameBox>>,
 }
 
 /// Call once before creating any fence.
@@ -115,72 +134,178 @@ pub fn register_class() -> Result<()> {
 }
 
 impl FenceWindow {
-    /// Creates and shows a fence. `owner` is the desktop window, if any.
-    pub fn create(settings: FenceSettings, owner: Option<HWND>) -> Result<Rc<Self>> {
-        let dpi = match settings.pretend_dpi {
-            Some(dpi) => dpi,
-            None => display::dpi()?,
-        };
-        let area = display::work_area()?;
-        // A remembered position keeps its exact place, even off the grid.
-        let bounds = match settings.bounds {
-            Some(bounds) => snapping::fit(bounds, area, 1),
-            None => snapping::fit(starting_bounds(area, dpi), area, scale(settings.grid_spacing, dpi)),
-        };
+    /// Creates and shows a fence. `owner` is the desktop window. Call
+    /// [`close`](Self::close) before dropping the result.
+    pub fn create(record: Fence, common: Common, display: Display, owner: HWND) -> Result<Rc<Self>> {
+        let bounds = place_for(&record, &display).bounds(display.area, display.dpi, common.grid_spacing);
         let fence = Rc::new(Self {
-            settings,
+            common,
+            record: RefCell::new(record),
+            display: Cell::new(display),
             window: Cell::new(HWND::default()),
             view: RefCell::new(None),
+            view_is_ready: Cell::new(false),
+            folder_state: Cell::new(FolderState::Checking),
+            check_is_running: Cell::new(false),
             closing: Cell::new(false),
             bounds: Cell::new(bounds),
             drag: Cell::new(None),
             press: Cell::new(None),
             grid: RefCell::new(None),
+            rename_box: RefCell::new(None),
         });
+        if let Err(error) = fence.create_window(owner) {
+            fence.close();
+            return Err(error);
+        }
+        fence.check_folder();
+        Ok(fence)
+    }
 
+    fn create_window(self: &Rc<Self>, owner: HWND) -> Result<()> {
+        let bounds = self.bounds.get();
+        let title = HSTRING::from(&self.record.borrow().title);
         // SAFETY: the pointer given to CreateWindowExW is read in WM_NCCREATE
-        // and stored in the window. `Drop` destroys the window before the
-        // allocation is freed, and an `Rc` allocation never moves.
+        // and stored in the window. `close` or `Drop` destroys the window
+        // before the allocation is freed, and an `Rc` allocation never moves.
         unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 w!("KraalFence"),
-                &HSTRING::from(&fence.settings.title),
+                &title,
                 WS_POPUP | WS_CLIPCHILDREN,
                 bounds.left,
                 bounds.top,
                 bounds.width(),
                 bounds.height(),
-                owner,
+                Some(owner),
                 None,
                 Some(GetModuleHandleW(None)?.into()),
-                Some(Rc::as_ptr(&fence).cast()),
+                Some(Rc::as_ptr(self).cast()),
             )?;
-            let window = fence.window.get();
-            let alpha = (u32::from(fence.settings.opacity_percent) * 255 / 100) as u8;
+            let window = self.window.get();
+            let alpha = (u32::from(self.common.opacity_percent) * 255 / 100) as u8;
             SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA)?;
-
-            let view = ShellView::create(
-                window,
-                fence.view_area(),
-                &fence.settings.folder,
-                fence.settings.view,
-                fence.settings.list,
-            )?;
-            *fence.view.borrow_mut() = Some(Rc::new(view));
-
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE); // Returns the previous state.
             SetWindowPos(
                 window,
                 Some(HWND_BOTTOM),
-                bounds.left,
-                bounds.top,
-                bounds.width(),
-                bounds.height(),
-                SWP_NOACTIVATE,
-            )?;
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
         }
-        Ok(fence)
+    }
+
+    /// Destroys the window. The record stays readable.
+    pub fn close(&self) {
+        self.closing.set(true);
+        if !self.window.get().is_invalid() {
+            // SAFETY: same thread that created the window. WM_NCDESTROY clears
+            // the stored pointer before this returns.
+            let _ = unsafe { DestroyWindow(self.window.get()) };
+        }
+    }
+
+    pub fn record(&self) -> Fence {
+        self.record.borrow().clone()
+    }
+
+    pub fn is_renaming_in(&self, window: HWND) -> bool {
+        self.rename_box.borrow().as_ref().is_some_and(|b| b.window() == window)
+    }
+
+    /// Picks up view changes the user made inside the Explorer view.
+    pub fn update_record(&self) {
+        let Some(view) = self.view().filter(|_| self.view_is_ready.get()) else {
+            return;
+        };
+        let mut now = match view.read(self.display.get().dpi) {
+            Ok(now) => now,
+            Err(error) => {
+                tracing::debug!("could not read the view: {error}");
+                return;
+            }
+        };
+        let saved = self.record.borrow().view.clone();
+        if now.mode != ViewMode::Details {
+            now.columns = saved.columns;
+        } else if saved.mode != ViewMode::Details {
+            // The user has just switched to details. Give the new column header
+            // its colours and the widths from last time.
+            now.columns = saved.columns;
+            self.record.borrow_mut().view = now;
+            self.apply_view();
+            return;
+        }
+        self.record.borrow_mut().view = now;
+    }
+
+    fn apply_view(&self) {
+        let Some(view) = self.view() else { return };
+        let settings = self.record.borrow().view.clone();
+        let result = view
+            .apply(&settings, self.display.get().dpi)
+            .and_then(|()| view.apply_dark(self.window.get()));
+        if let Err(error) = result {
+            tracing::warn!("could not apply the view settings: {error}");
+        }
+    }
+
+    /// Asks a background thread whether the folder exists. A disconnected
+    /// network drive can take many seconds to answer.
+    pub fn check_folder(&self) {
+        if self.check_is_running.replace(true) {
+            return;
+        }
+        let folder = self.record.borrow().folder.clone();
+        let window = self.window.get().0 as isize; // Handles cannot cross threads, numbers can.
+        std::thread::spawn(move || {
+            let exists = usize::from(folder.is_dir());
+            // SAFETY: posting to a window handle is safe even if it has gone.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(window as *mut _)),
+                    WM_FOLDER_CHECKED,
+                    WPARAM(exists),
+                    LPARAM(0),
+                )
+            };
+        });
+    }
+
+    fn folder_checked(&self, exists: bool) {
+        self.check_is_running.set(false);
+        if exists == self.view().is_some() && self.folder_state.get() != FolderState::Checking {
+            return;
+        }
+        let folder = self.record.borrow().folder.clone();
+        self.view_is_ready.set(false);
+        // Taken out first, so the borrow has ended when the view drops.
+        let old = self.view.borrow_mut().take();
+        drop(old);
+
+        let mut state = FolderState::Unavailable;
+        if exists {
+            match ShellView::create(self.window.get(), self.view_area(), &folder) {
+                Ok(view) => {
+                    *self.view.borrow_mut() = Some(Rc::new(view));
+                    state = FolderState::Available;
+                }
+                Err(error) => tracing::warn!("could not show {}: {error}", folder.display()),
+            }
+        } else if self.folder_state.get() != FolderState::Unavailable {
+            tracing::warn!("{} is not available", folder.display());
+        }
+        self.folder_state.set(state);
+        self.repaint();
+    }
+
+    fn repaint(&self) {
+        // SAFETY: a stale handle only makes this fail.
+        let _ = unsafe { InvalidateRect(Some(self.window.get()), None, false) };
     }
 
     pub fn window(&self) -> HWND {
@@ -191,19 +316,12 @@ impl FenceWindow {
         self.view.borrow().clone()
     }
 
-    /// Where the fence is, or was when its window was destroyed.
     pub fn bounds(&self) -> Rect {
         self.bounds.get()
     }
 
-    fn dpi(&self) -> u32 {
-        // SAFETY: a stale handle only makes this return 0, handled by `max`.
-        let actual = || unsafe { GetDpiForWindow(self.window.get()) }.max(96);
-        self.settings.pretend_dpi.unwrap_or_else(actual)
-    }
-
     fn scaled(&self, logical: u32) -> i32 {
-        scale(logical, self.dpi())
+        scale(logical, self.display.get().dpi)
     }
 
     fn set_bounds(&self, bounds: Rect) {
@@ -224,18 +342,20 @@ impl FenceWindow {
         }
     }
 
-    /// Moves the fence back inside the work area after a display change.
-    fn refit(&self, bounds: Rect, spacing: i32) {
-        match display::work_area() {
-            Ok(area) => {
-                let fitted = snapping::fit(bounds, area, spacing);
-                if fitted != self.bounds.get() {
-                    tracing::info!("the display changed, fence now at {fitted:?}");
-                    self.set_bounds(fitted);
-                }
-            }
-            Err(error) => tracing::warn!("could not read the work area: {error}"),
+    /// Puts the fence where it belongs on a changed display. The saved place is
+    /// left alone, so changing back restores it exactly.
+    pub fn display_changed(&self, display: Display) {
+        self.display.set(display);
+        let place = place_for(&self.record.borrow(), &display);
+        self.set_bounds(place.bounds(display.area, display.dpi, self.common.grid_spacing));
+        if let Some(view) = self.view() {
+            view.set_area(self.view_area());
         }
+        if self.view_is_ready.get() {
+            self.apply_view(); // Column widths depend on the scaling.
+        }
+        self.repaint();
+        tracing::info!("the display changed, fence now at {:?}", self.bounds.get());
     }
 
     fn start_drag(&self) {
@@ -253,7 +373,9 @@ impl FenceWindow {
         // Taken out first, so the borrow has ended when the window is destroyed.
         let grid = self.grid.borrow_mut().take();
         drop(grid);
-        tracing::info!("fence now at {:?}", self.bounds.get());
+        let display = self.display.get();
+        let place = Place::new(self.bounds.get(), display.area, display.dpi);
+        self.record.borrow_mut().places.insert(display.key(), place);
     }
 
     /// The position to use while dragging. `dragged` is `None` for a move.
@@ -263,11 +385,11 @@ impl FenceWindow {
     /// behind the mouse.
     fn drag_bounds(&self, dragged: Option<Edges>) -> Option<Rect> {
         let drag = self.drag.get()?;
-        let area = display::work_area().ok()?;
+        let area = self.display.get().area;
         let cursor = cursor_position()?;
         // SAFETY: only reads the state of a key.
         let alt_is_down = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) } < 0;
-        let grid_spacing = self.scaled(self.settings.grid_spacing);
+        let grid_spacing = self.scaled(self.common.grid_spacing);
         self.show_grid(area, grid_spacing);
 
         let spacing = if alt_is_down { 1 } else { grid_spacing };
@@ -302,7 +424,9 @@ impl FenceWindow {
         let (x, y) = (x - bounds.left, y - bounds.top);
         let (border, corner) = (self.scaled(GRIP), self.scaled(CORNER_GRIP));
         let edges = snapping::edges_at(x, y, bounds.width(), bounds.height(), border, corner);
-        if edges != Edges::default() {
+        if self.record.borrow().locked && edges != Edges::default() {
+            HTBORDER // A border that cannot be dragged.
+        } else if edges != Edges::default() {
             // The HT codes are in the same order as the WMSZ codes.
             sizing_code(edges) - WMSZ_LEFT + HTLEFT
         } else if y < self.scaled(TITLE_HEIGHT) {
@@ -358,42 +482,137 @@ impl FenceWindow {
                 let _ = DeleteObject(brush.into());
             }
 
-            let mut metrics = NONCLIENTMETRICSW {
-                cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-            let _ = SystemParametersInfoForDpi(
-                SPI_GETNONCLIENTMETRICS.0,
-                metrics.cbSize,
-                Some((&raw mut metrics).cast()),
-                0,
-                self.dpi(),
-            );
-            let font = CreateFontIndirectW(&metrics.lfCaptionFont);
+            let font = self.title_font();
             let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, TITLE_TEXT);
-            let mut text: Vec<u16> = self.settings.title.encode_utf16().collect();
-            let mut text_area = RECT {
-                left: title.left + self.scaled(10),
-                right: title.right - self.scaled(10),
-                ..title
-            };
-            DrawTextW(
-                dc,
-                &mut text,
-                &mut text_area,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            let mut text: Vec<u16> = self.record.borrow().title.encode_utf16().collect();
+            let style = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+            DrawTextW(dc, &mut text, &mut self.title_text_area(), style);
+            if self.folder_state.get() == FolderState::Unavailable {
+                let folder = self.record.borrow().folder.display().to_string();
+                let message =
+                    format!("This folder is not available:\n{folder}\n\nIt will appear here when it is back.");
+                let mut text: Vec<u16> = message.encode_utf16().collect();
+                let mut area = self.view_area();
+                area.left += self.scaled(12);
+                area.top += self.scaled(12);
+                area.right -= self.scaled(12);
+                DrawTextW(dc, &mut text, &mut area, DT_WORDBREAK | DT_NOPREFIX);
+            }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font.into());
             let _ = EndPaint(window, &paint);
         }
     }
 
+    fn title_text_area(&self) -> RECT {
+        let inset = self.scaled(10);
+        RECT {
+            left: inset,
+            top: self.scaled(OUTLINE_WIDTH),
+            right: (self.client_area().right - inset).max(inset),
+            bottom: self.scaled(TITLE_HEIGHT),
+        }
+    }
+
+    /// The caller must delete the font.
+    fn title_font(&self) -> HFONT {
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the call writes one NONCLIENTMETRICSW, and `metrics` is one.
+        unsafe {
+            let _ = SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                metrics.cbSize,
+                Some((&raw mut metrics).cast()),
+                0,
+                self.display.get().dpi,
+            );
+            CreateFontIndirectW(&metrics.lfCaptionFont)
+        }
+    }
+
+    fn start_rename(&self) {
+        let mut area = self.title_text_area();
+        area.top += self.scaled(5); // Text boxes draw their text at the top.
+        area.bottom -= self.scaled(3);
+        let title = self.record.borrow().title.clone();
+        match RenameBox::open(self.window.get(), area, &title, self.title_font()) {
+            Ok(rename_box) => *self.rename_box.borrow_mut() = Some(rename_box),
+            Err(error) => tracing::warn!("could not rename: {error}"),
+        }
+    }
+
+    /// Does nothing if the rename has already ended: closing the box takes its
+    /// focus away, which reports the end a second time.
+    fn end_rename(&self, keep: bool) {
+        let Some(rename_box) = self.rename_box.borrow_mut().take() else {
+            return;
+        };
+        let title = rename_box.text().trim().to_owned();
+        drop(rename_box);
+        if keep && !title.is_empty() {
+            // SAFETY: the window is alive during its own message.
+            let _ = unsafe { SetWindowTextW(self.window.get(), &HSTRING::from(&title)) };
+            self.record.borrow_mut().title = title;
+        }
+        self.repaint();
+    }
+
+    fn show_menu(&self, at: POINT) {
+        self.update_record(); // So the ticks match what is on screen.
+        let record = self.record();
+        let command = match menu::show(self.window.get(), at, &record) {
+            Ok(Some(command)) => command,
+            Ok(None) => return,
+            Err(error) => return tracing::warn!("could not show the menu: {error}"),
+        };
+        tracing::info!("menu command: {command:?}");
+        let mut view = record.view;
+        match command {
+            Command::View(mode, icon_size) => {
+                view.mode = mode;
+                view.icon_size = icon_size;
+                self.change_view(view);
+            }
+            Command::SortBy(property) => {
+                let ascending = view.sort.first().is_none_or(|sort| sort.ascending);
+                view.sort = vec![Sort {
+                    property: property.to_owned(),
+                    ascending,
+                }];
+                self.change_view(view);
+            }
+            Command::SortAscending(ascending) => {
+                if let Some(sort) = view.sort.first_mut() {
+                    sort.ascending = ascending;
+                }
+                self.change_view(view);
+            }
+            Command::Rename => self.start_rename(),
+            Command::ToggleLock => self.record.borrow_mut().locked = !record.locked,
+            Command::OpenFolder => shell_view::open_folder(&record.folder),
+            Command::NewFence => self.tell_controller(WM_NEW_FENCE),
+            Command::LinkFolder => self.tell_controller(WM_LINK_FOLDER),
+            Command::Remove => self.tell_controller(WM_REMOVE_FENCE),
+            Command::Exit => self.tell_controller(WM_EXIT),
+        }
+    }
+
+    fn change_view(&self, view: ViewSettings) {
+        self.record.borrow_mut().view = view;
+        if self.view_is_ready.get() {
+            self.apply_view();
+        }
+    }
+
     fn tell_controller(&self, message: u32) {
+        let window = WPARAM(self.window.get().0 as usize);
         // SAFETY: posting to a window handle is safe even if it has gone.
-        let _ = unsafe { PostMessageW(Some(self.settings.controller), message, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.common.controller), message, window, LPARAM(0)) };
     }
 
     /// Returns `None` for messages that need the default handling.
@@ -431,8 +650,36 @@ impl FenceWindow {
                 Some(LRESULT(self.hit_test(point.x, point.y) as isize))
             }
             WM_NCLBUTTONDOWN => {
+                if self.record.borrow().locked {
+                    return Some(LRESULT(0));
+                }
                 self.press.set(Some(point_from(lparam)));
                 None // The default handling starts the move or resize.
+            }
+            WM_NCRBUTTONUP => {
+                self.show_menu(point_from(lparam));
+                Some(LRESULT(0))
+            }
+            WM_RENAME_DONE => {
+                self.end_rename(wparam.0 == 1);
+                Some(LRESULT(0))
+            }
+            WM_CTLCOLOREDIT => {
+                // The rename box asks for its colours.
+                let dc = HDC(wparam.0 as *mut _);
+                // SAFETY: the device context is valid for this message, and
+                // the stock brush never needs deleting.
+                let brush = unsafe {
+                    SetTextColor(dc, TITLE_TEXT);
+                    SetBkColor(dc, TITLE_BACKGROUND);
+                    SetDCBrushColor(dc, TITLE_BACKGROUND);
+                    GetStockObject(DC_BRUSH)
+                };
+                Some(LRESULT(brush.0 as isize))
+            }
+            WM_FOLDER_CHECKED => {
+                self.folder_checked(wparam.0 == 1);
+                Some(LRESULT(0))
             }
             WM_ENTERSIZEMOVE => {
                 self.start_drag();
@@ -449,20 +696,10 @@ impl FenceWindow {
                 unsafe { *(lparam.0 as *mut RECT) = bounds.into() };
                 Some(LRESULT(1))
             }
-            WM_DISPLAYCHANGE => {
-                self.refit(self.bounds.get(), 1);
-                None
-            }
-            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
-                self.refit(self.bounds.get(), 1);
-                None
-            }
+            // The app works out the new position for every fence, so the
+            // suggested one is not used.
             WM_DPICHANGED => {
-                // SAFETY: for this message lparam points to the suggested bounds.
-                let suggested = unsafe { *(lparam.0 as *const RECT) };
-                self.refit(suggested.into(), self.scaled(self.settings.grid_spacing));
-                // SAFETY: a stale handle only makes this fail.
-                let _ = unsafe { InvalidateRect(Some(self.window.get()), None, false) };
+                self.tell_controller(WM_CHECK_DISPLAY);
                 Some(LRESULT(0))
             }
             WM_SETFOCUS => {
@@ -477,33 +714,28 @@ impl FenceWindow {
                 Some(LRESULT(0))
             }
             WM_VIEW_READY => {
-                if let Some(view) = self.view() {
-                    view.apply_dark(self.window.get(), self.settings.dark);
-                    view.log_state();
-                }
+                self.apply_view();
+                self.view_is_ready.set(true);
                 Some(LRESULT(0))
             }
             WM_OPEN_FOLDER => {
                 // SAFETY: only BrowserEvents sends this, with a list it gave up.
-                unsafe { shell_view::open_in_explorer(lparam.0 as *mut _) };
+                unsafe { shell_view::open_id_list(lparam.0 as *mut _) };
                 Some(LRESULT(0))
             }
-            // Alt+F4. Until the tray menu exists, this is how the user exits.
-            WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_CLOSE as usize => {
-                self.tell_controller(WM_FENCE_CLOSED);
-                Some(LRESULT(0))
-            }
+            // Alt+F4, or another program asking the window to close.
             WM_CLOSE => {
-                // Not from Alt+F4, so another program (or the system) sent it.
-                tracing::info!("the fence received WM_CLOSE");
-                self.tell_controller(WM_FENCE_CLOSED);
+                self.tell_controller(WM_EXIT);
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
-                tracing::info!("the fence window is being destroyed (by us: {})", self.closing.get());
                 // Taken out first, so the borrow has ended when the view drops.
                 let view = self.view.borrow_mut().take();
                 drop(view);
+                let rename_box = self.rename_box.borrow_mut().take();
+                drop(rename_box);
+                let grid = self.grid.borrow_mut().take();
+                drop(grid);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -513,19 +745,25 @@ impl FenceWindow {
 
 impl Drop for FenceWindow {
     fn drop(&mut self) {
-        self.closing.set(true);
-        if !self.window.get().is_invalid() {
-            // SAFETY: same thread that created the window. WM_NCDESTROY clears
-            // the stored pointer before this returns.
-            let _ = unsafe { DestroyWindow(self.window.get()) };
+        let window = self.window.get();
+        if !window.is_invalid() {
+            // Only reached if `close` was forgotten. Clearing the pointer first
+            // means that no message can reach this value while it is going away.
+            // SAFETY: same thread that created the window.
+            unsafe {
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(window);
+            }
         }
     }
 }
 
 unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // SAFETY: WM_NCCREATE carries the pointer given to CreateWindowExW. It
-    // stays valid until WM_NCDESTROY clears it (see `create` and `drop`). Only
-    // shared references are made from it, and changing fields are in cells.
+    // SAFETY: WM_NCCREATE carries the pointer given to CreateWindowExW, which
+    // came from an `Rc`. It stays valid until WM_NCDESTROY or `Drop` clears it.
+    // Taking a share of the `Rc` for each message keeps the fence alive even if
+    // the app lets go of it while a menu or dialog is open. Only shared
+    // references are made, and changing fields are in cells.
     unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
@@ -535,19 +773,36 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         }
         let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *const FenceWindow;
-        if let Some(fence) = pointer.as_ref() {
+        if !pointer.is_null() {
+            Rc::increment_strong_count(pointer);
+            let fence = Rc::from_raw(pointer);
             if message == WM_NCDESTROY {
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-                fence.window.set(HWND::default());
                 if !fence.closing.get() {
                     fence.tell_controller(WM_FENCE_LOST);
                 }
+                fence.window.set(HWND::default());
             } else if let Some(result) = fence.handle(message, wparam, lparam) {
                 return result;
             }
         }
         DefWindowProcW(window, message, wparam, lparam)
     }
+}
+
+/// The saved place for this resolution, or else for any other one.
+fn place_for(record: &Fence, display: &Display) -> Place {
+    let place = record
+        .places
+        .get(&display.key())
+        .or_else(|| record.places.values().next());
+    place.copied().unwrap_or(Place {
+        left: 0,
+        top: 0,
+        width: WIDTH as i32,
+        height: HEIGHT as i32,
+        dpi: 96,
+    })
 }
 
 fn cursor_position() -> Option<POINT> {
@@ -562,18 +817,6 @@ fn point_from(lparam: LPARAM) -> POINT {
     POINT {
         x: (lparam.0 as i16).into(),
         y: ((lparam.0 >> 16) as i16).into(),
-    }
-}
-
-/// Top right of the work area.
-fn starting_bounds(area: Rect, dpi: u32) -> Rect {
-    let right = area.right - scale(MARGIN, dpi);
-    let top = area.top + scale(MARGIN, dpi);
-    Rect {
-        left: right - scale(WIDTH, dpi),
-        top,
-        right,
-        bottom: top + scale(HEIGHT, dpi),
     }
 }
 

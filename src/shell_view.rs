@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, PROPERTYKEY, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::SetTextColor;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::{
@@ -11,21 +11,23 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, EBO_NOBORDER, EBO_NOPERSISTVIEWSTATE, EBO_NOTRAVELLOG, ExplorerBrowser, FOLDERSETTINGS,
-    FVM_DETAILS, FVM_ICON, FVO_VISTALAYOUT, FWF_NOCLIENTEDGE, FWF_NOHEADERINALLVIEWS, IExplorerBrowser,
+    CM_COLUMNINFO, CM_ENUM_VISIBLE, CM_MASK_WIDTH, DefSubclassProc, EBO_NOBORDER, EBO_NOPERSISTVIEWSTATE,
+    EBO_NOTRAVELLOG, ExplorerBrowser, FOLDERSETTINGS, FVM_CONTENT, FVM_DETAILS, FVM_ICON, FVM_LIST, FVM_SMALLICON,
+    FVM_TILE, FVO_VISTALAYOUT, FWF_NOCLIENTEDGE, FWF_NOHEADERINALLVIEWS, IColumnManager, IExplorerBrowser,
     IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IFolderView2, IFolderViewOptions, IInputObject, ILClone,
     ILFree, IShellItem, IShellView, IVisualProperties, RemoveWindowSubclass, SBSP_ABSOLUTE, SEE_MASK_IDLIST,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SICHINT_CANONICAL,
-    SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL, SetWindowSubclass, ShellExecuteExW, VPCF_BACKGROUND, VPCF_SORTCOLUMN,
-    VPCF_SUBTEXT, VPCF_TEXT, VPCF_TEXTBACKGROUND,
+    SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL, SORT_ASCENDING, SORT_DESCENDING, SORTCOLUMN, SetWindowSubclass,
+    ShellExecuteExW, VPCF_BACKGROUND, VPCF_SORTCOLUMN, VPCF_SUBTEXT, VPCF_TEXT, VPCF_TEXTBACKGROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetParent, IsChild, MSG, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_NCDESTROY,
     WM_NOTIFY,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement, w};
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement, w};
 
-use crate::options::{Dark, List, View};
+use crate::layout_storage::{Column, DATE_MODIFIED, NAME, SIZE, Sort, TYPE, ViewMode, ViewSettings};
+use crate::snapping::rescale;
 
 /// Posted to the fence when the user opens a folder. `lparam` is an item ID
 /// list that the receiver passes to [`open_in_explorer`].
@@ -46,17 +48,13 @@ pub struct ShellView {
 }
 
 impl ShellView {
-    /// Creates the view as a child of `parent` and shows `folder` in it.
-    pub fn create(parent: HWND, area: RECT, folder: &Path, view: View, list: List) -> Result<Self> {
-        let mode = match view {
-            View::Icons => FVM_ICON,
-            View::Details => FVM_DETAILS,
-        };
+    /// Creates the view as a child of `parent` and shows `folder` in it. The
+    /// parent gets [`WM_VIEW_READY`] when settings can be applied.
+    pub fn create(parent: HWND, area: RECT, folder: &Path) -> Result<Self> {
         let settings = FOLDERSETTINGS {
-            ViewMode: mode.0 as u32,
+            ViewMode: FVM_ICON.0 as u32,
             fFlags: (FWF_NOCLIENTEDGE | FWF_NOHEADERINALLVIEWS).0 as u32,
         };
-
         let path = HSTRING::from(folder);
 
         // SAFETY: OLE is initialised on this thread, `parent` is a live window
@@ -67,10 +65,10 @@ impl ShellView {
             let browser: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
             browser.SetOptions(EBO_NOBORDER | EBO_NOPERSISTVIEWSTATE | EBO_NOTRAVELLOG)?;
             browser.Initialize(parent, &area, Some(&settings))?;
-            if list == List::Classic {
-                let options: IFolderViewOptions = browser.cast()?;
-                options.SetFolderViewOptions(FVO_VISTALAYOUT, FVO_VISTALAYOUT)?;
-            }
+            // The modern list control ignores every documented dark setting, so
+            // ask for the classic one.
+            let options: IFolderViewOptions = browser.cast()?;
+            options.SetFolderViewOptions(FVO_VISTALAYOUT, FVO_VISTALAYOUT)?;
 
             // From here on, dropping `shell_view` destroys the browser.
             let mut shell_view = Self {
@@ -120,52 +118,171 @@ impl ShellView {
         unsafe { (input.vtable().TranslateAcceleratorIO)(input.as_raw(), message) == S_OK }
     }
 
-    /// Applies the chosen dark method, and logs what each call reported.
-    pub fn apply_dark(&self, fence: HWND, dark: Dark) {
-        if dark == Dark::None {
-            return;
-        }
+    /// Darkens the list and its column header. Needed again when the view
+    /// changes to details, because that creates the header.
+    pub fn apply_dark(&self, fence: HWND) -> Result<()> {
         // SAFETY: the browser is alive, and the strings are static.
         unsafe {
-            match self.browser.GetCurrentView::<IVisualProperties>() {
-                Ok(visual) => {
-                    if dark != Dark::Theme {
-                        for (part, colour) in [
-                            (VPCF_BACKGROUND, BACKGROUND),
-                            (VPCF_TEXT, TEXT),
-                            (VPCF_SUBTEXT, SUBTEXT),
-                            (VPCF_TEXTBACKGROUND, BACKGROUND),
-                            (VPCF_SORTCOLUMN, BACKGROUND),
-                        ] {
-                            tracing::info!(
-                                "IVisualProperties::SetColor({}) -> {:?}",
-                                part.0,
-                                visual.SetColor(part, colour)
-                            );
-                        }
-                    }
-                    if dark != Dark::Colours {
-                        let result = visual.SetTheme(w!("DarkMode_Explorer"), PCWSTR::null());
-                        tracing::info!("IVisualProperties::SetTheme -> {result:?}");
-                    }
-                }
-                Err(error) => tracing::warn!("the view has no IVisualProperties: {error}"),
+            let visual: IVisualProperties = self.browser.GetCurrentView()?;
+            for (part, colour) in [
+                (VPCF_BACKGROUND, BACKGROUND),
+                (VPCF_TEXT, TEXT),
+                (VPCF_SUBTEXT, SUBTEXT),
+                (VPCF_TEXTBACKGROUND, BACKGROUND),
+                (VPCF_SORTCOLUMN, BACKGROUND),
+            ] {
+                visual.SetColor(part, colour)?;
             }
-            if dark != Dark::Colours {
-                // The return value carries no information for this function.
-                let _ = EnumChildWindows(Some(fence), Some(theme_child), LPARAM(0));
-            }
+            visual.SetTheme(w!("DarkMode_Explorer"), PCWSTR::null())?;
+            // The return value carries no information for this function.
+            let _ = EnumChildWindows(Some(fence), Some(theme_child), LPARAM(0));
         }
+        Ok(())
     }
 
-    pub fn log_state(&self) {
-        // SAFETY: the browser is alive.
-        let count = unsafe {
-            self.browser
-                .GetCurrentView::<IFolderView2>()
-                .and_then(|view| view.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW))
+    /// Applies the view mode, sort order and columns.
+    pub fn apply(&self, settings: &ViewSettings, dpi: u32) -> Result<()> {
+        let (mode, icon_size) = match settings.mode {
+            ViewMode::Icons => (FVM_ICON, settings.icon_size),
+            // The usual size, -1, would give medium icons here.
+            ViewMode::SmallIcons => (FVM_SMALLICON, 16),
+            // -1 asks for the usual size.
+            ViewMode::List => (FVM_LIST, -1),
+            ViewMode::Details => (FVM_DETAILS, -1),
+            ViewMode::Tiles => (FVM_TILE, -1),
+            ViewMode::Content => (FVM_CONTENT, -1),
         };
-        tracing::info!("view is ready, item count: {count:?}");
+        let sort: Vec<SORTCOLUMN> = settings
+            .sort
+            .iter()
+            .filter_map(|sort| {
+                Some(SORTCOLUMN {
+                    propkey: key_from_name(&sort.property)?,
+                    direction: if sort.ascending {
+                        SORT_ASCENDING
+                    } else {
+                        SORT_DESCENDING
+                    },
+                })
+            })
+            .collect();
+        let columns: Vec<(PROPERTYKEY, i32)> = settings
+            .columns
+            .iter()
+            .filter_map(|column| Some((key_from_name(&column.property)?, column.width)))
+            .collect();
+
+        // SAFETY: the browser is alive, and every pointer refers to a local
+        // that outlives its call.
+        unsafe {
+            let view: IFolderView2 = self.browser.GetCurrentView()?;
+            view.SetViewModeAndIconSize(mode, icon_size)?;
+            if !sort.is_empty() {
+                view.SetSortColumns(&sort)?;
+            }
+            if !columns.is_empty() {
+                let manager: IColumnManager = view.cast()?;
+                let keys: Vec<PROPERTYKEY> = columns.iter().map(|(key, _)| *key).collect();
+                manager.SetColumns(&keys)?;
+                for (key, width) in &columns {
+                    let info = CM_COLUMNINFO {
+                        cbSize: size_of::<CM_COLUMNINFO>() as u32,
+                        dwMask: CM_MASK_WIDTH.0 as u32,
+                        uWidth: rescale(*width, 96, dpi).max(1) as u32,
+                        ..Default::default()
+                    };
+                    manager.SetColumnInfo(key, &info)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads back what the user sees now, including changes made with the
+    /// view's own menu, the column header or Ctrl and the mouse wheel.
+    pub fn read(&self, dpi: u32) -> Result<ViewSettings> {
+        // SAFETY: the browser is alive, and every pointer refers to a local
+        // that outlives its call.
+        unsafe {
+            let view: IFolderView2 = self.browser.GetCurrentView()?;
+            let (mut mode, mut icon_size) = (FVM_ICON, 0);
+            view.GetViewModeAndIconSize(&mut mode, &mut icon_size)?;
+
+            let mut sort = vec![SORTCOLUMN::default(); view.GetSortColumnCount()?.max(0) as usize];
+            if !sort.is_empty() {
+                view.GetSortColumns(&mut sort)?;
+            }
+
+            let manager: IColumnManager = view.cast()?;
+            let mut keys = vec![PROPERTYKEY::default(); manager.GetColumnCount(CM_ENUM_VISIBLE)? as usize];
+            if !keys.is_empty() {
+                manager.GetColumns(CM_ENUM_VISIBLE, &mut keys)?;
+            }
+            let mut columns = Vec::new();
+            for key in &keys {
+                let mut info = CM_COLUMNINFO {
+                    cbSize: size_of::<CM_COLUMNINFO>() as u32,
+                    dwMask: CM_MASK_WIDTH.0 as u32,
+                    ..Default::default()
+                };
+                manager.GetColumnInfo(key, &mut info)?;
+                columns.push(Column {
+                    property: name_from_key(key),
+                    width: rescale(info.uWidth as i32, dpi, 96),
+                });
+            }
+
+            Ok(ViewSettings {
+                mode: match mode {
+                    FVM_SMALLICON => ViewMode::SmallIcons,
+                    FVM_LIST => ViewMode::List,
+                    FVM_DETAILS => ViewMode::Details,
+                    FVM_TILE => ViewMode::Tiles,
+                    FVM_CONTENT => ViewMode::Content,
+                    _ => ViewMode::Icons,
+                },
+                icon_size,
+                sort: sort
+                    .iter()
+                    .map(|sort| Sort {
+                        property: name_from_key(&sort.propkey),
+                        ascending: sort.direction == SORT_ASCENDING,
+                    })
+                    .collect(),
+                columns,
+            })
+        }
+    }
+}
+
+/// The property set that holds a file's name, type, size and dates.
+const STORAGE: GUID = GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac);
+/// Readable names for the properties most people use.
+const KNOWN_PROPERTIES: [(&str, u32); 4] = [(NAME, 10), (DATE_MODIFIED, 14), (TYPE, 4), (SIZE, 12)];
+
+fn key_from_name(name: &str) -> Option<PROPERTYKEY> {
+    if let Some((_, pid)) = KNOWN_PROPERTIES.iter().find(|(known, _)| *known == name) {
+        return Some(PROPERTYKEY {
+            fmtid: STORAGE,
+            pid: *pid,
+        });
+    }
+    let (format, pid) = name.split_once('/')?;
+    let digits = format.replace('-', "");
+    (digits.len() == 32).then_some(())?;
+    Some(PROPERTYKEY {
+        fmtid: GUID::from_u128(u128::from_str_radix(&digits, 16).ok()?),
+        pid: pid.parse().ok()?,
+    })
+}
+
+fn name_from_key(key: &PROPERTYKEY) -> String {
+    let known = KNOWN_PROPERTIES
+        .iter()
+        .find(|(_, pid)| key.fmtid == STORAGE && key.pid == *pid);
+    match known {
+        Some((name, _)) => (*name).to_owned(),
+        None => format!("{:?}/{}", key.fmtid, key.pid),
     }
 }
 
@@ -200,15 +317,13 @@ unsafe extern "system" fn theme_child(window: HWND, _: LPARAM) -> BOOL {
         } else {
             w!("DarkMode_Explorer")
         };
-        let result = SetWindowTheme(window, theme, PCWSTR::null());
-        tracing::info!("SetWindowTheme on {class} -> {result:?}");
+        let _ = SetWindowTheme(window, theme, PCWSTR::null()); // Without it, only scroll bars stay light.
         if class == "SysHeader32"
             && let Ok(list) = GetParent(window)
         {
             // The dark header theme leaves the text black. The header asks its
             // parent for colours, so the list is where to answer.
-            let added = SetWindowSubclass(list, Some(list_procedure), 1, 0);
-            tracing::info!("header text colour hook added: {}", added.as_bool());
+            let _ = SetWindowSubclass(list, Some(list_procedure), 1, 0);
         }
     }
     BOOL(1) // Keep enumerating.
@@ -248,21 +363,36 @@ unsafe extern "system" fn list_procedure(
 ///
 /// # Safety
 /// `id_list` must come from a [`WM_OPEN_FOLDER`] message and be used only once.
-pub unsafe fn open_in_explorer(id_list: *mut ITEMIDLIST) {
+pub unsafe fn open_id_list(id_list: *mut ITEMIDLIST) {
+    open(SHELLEXECUTEINFOW {
+        fMask: SEE_MASK_IDLIST,
+        lpIDList: id_list.cast(),
+        ..Default::default()
+    });
+    // SAFETY: the caller hands over the list, and `open` has finished with it.
+    unsafe { ILFree(Some(id_list)) };
+}
+
+/// Opens a folder in its own window, as above.
+pub fn open_folder(folder: &Path) {
+    let path = HSTRING::from(folder);
+    open(SHELLEXECUTEINFOW {
+        lpFile: PCWSTR(path.as_ptr()),
+        ..Default::default()
+    });
+}
+
+/// The pointers in `info` must be valid for this call.
+fn open(info: SHELLEXECUTEINFOW) {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_IDLIST,
         lpVerb: w!("open"),
-        lpIDList: id_list.cast(),
         nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
+        ..info
     };
-    // SAFETY: the caller hands over a valid list, freed only after its last use.
-    unsafe {
-        let result = ShellExecuteExW(&mut info);
-        tracing::info!("asked Windows to open a folder -> {result:?}");
-        ILFree(Some(id_list));
-    }
+    // SAFETY: both callers in this file keep their pointers valid.
+    let result = unsafe { ShellExecuteExW(&mut info) };
+    tracing::info!("asked Windows to open a folder -> {result:?}");
 }
 
 /// `implement` requires thread-safe fields, so this holds plain data rather

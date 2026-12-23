@@ -4,14 +4,44 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
 };
 use windows::core::Result;
 
 use crate::snapping::Rect;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Display {
+    pub width: i32,
+    pub height: i32,
+    pub area: Rect,
+    pub dpi: u32,
+}
+
+impl Display {
+    pub fn current(pretend_dpi: Option<u32>) -> Result<Self> {
+        // SAFETY: GetSystemMetrics has no pointers.
+        let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        Ok(Self {
+            width,
+            height,
+            area: work_area()?,
+            dpi: match pretend_dpi {
+                Some(dpi) => dpi,
+                None => dpi()?,
+            },
+        })
+    }
+
+    /// The name of this resolution in the layout file.
+    pub fn key(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+}
+
 /// The primary display without the taskbar, in physical pixels.
-pub fn work_area() -> Result<Rect> {
+fn work_area() -> Result<Rect> {
     let mut area = RECT::default();
     // SAFETY: SPI_GETWORKAREA writes one RECT, and `area` is a local RECT.
     unsafe {
@@ -26,7 +56,7 @@ pub fn work_area() -> Result<Rect> {
 }
 
 /// The primary display's DPI. 96 means 100% scaling.
-pub fn dpi() -> Result<u32> {
+fn dpi() -> Result<u32> {
     let (mut dpi, mut dpi_y) = (96, 96);
     // SAFETY: both pointers refer to locals. The primary display always
     // contains the point (0, 0).
