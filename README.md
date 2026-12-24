@@ -2,7 +2,7 @@
 
 Kraal shows folders as framed, translucent panels on the Windows desktop. Each panel is called a kraal.
 
-> 🚧 **Placeholder:** screenshot of a desktop with a few kraals.
+![Three kraals on a desktop, each showing the shortcuts in one folder](assets/screenshots/kraals.png)
 
 - **[Using Kraal](#using-kraal)**: download it, install it and use it. No programming needed.
 - **[Developing Kraal](#developing-kraal)**: build it from the source code or change it.
@@ -17,11 +17,15 @@ In South Africa, a kraal is an enclosure for livestock. Farmers bring cattle, sh
 
 ## Download and install
 
-> 🚧 **Placeholder:** there is no installer to download yet. This section will have:
-> - the download link
-> - which versions of Windows are supported
-> - the installation steps
-> - what to do if Windows shows "Windows protected your PC"
+You need 64-bit Windows 11. The installer also accepts Windows 10, but Kraal has not been tested on it.
+
+1. Open the [Releases page](https://github.com/nixiso/kraal/releases) and download **KraalSetup.exe** from the newest version.
+2. Run it. It installs Kraal for your own Windows account, so it does not need administrator rights.
+3. Leave **Start Kraal** ticked on the last page, or start it from the Start menu later.
+
+**If Windows shows "Windows protected your PC":** Kraal is not digitally signed yet, so Windows does not recognise it. If you downloaded it from the page above, choose **More info > Run anyway**. Your browser may also ask whether to keep the file.
+
+**If your antivirus says it found a threat**, do not allow the file. Please [report it](https://github.com/nixiso/kraal/issues) with the name of the threat.
 
 ## Getting started
 
@@ -44,7 +48,7 @@ Click the Kraal icon in the tray to add kraals, lock or hide them all, change se
 
 **Settings** has the default folder, theme, opacity, grid spacing and **Start with Windows**.
 
-> 🚧 **Placeholder:** screenshot of the tray menu.
+![The tray menu, with commands to add, lock and hide kraals, and Settings](assets/screenshots/tray-menu.png)
 
 ## Your own themes
 
@@ -79,7 +83,17 @@ Kraal keeps a backup of the settings and layout. If a file is damaged, Kraal use
 
 ## Help and problems
 
-> 🚧 **Placeholder:** common questions, and how to report a problem.
+**I can't see my kraals.** They sit behind your other windows. Press Win+D. If they are still missing, choose **Show all kraals** in the tray menu.
+
+**I can't find the Kraal icon.** Windows may have hidden it. Click the small arrow next to the clock.
+
+**What happens to my files if I remove a kraal or uninstall Kraal?** Nothing. A kraal only shows a folder, and the folder stays where it is.
+
+**Deleting a file inside a kraal** does delete it from the folder. It goes to the Recycle Bin, as in File Explorer.
+
+**Can I put kraals on a second screen?** Not yet. They only show on the main display.
+
+**Something else is wrong, or you have an idea?** [Open an issue](https://github.com/nixiso/kraal/issues). Say which version of Windows and Kraal you have, what you did, and what happened. Issues are public, so check screenshots for private names first.
 
 ---
 
@@ -170,7 +184,7 @@ If a check fails, no release is made. Never move a tag that people may have down
 
 ## Contributing
 
-> 🚧 **Placeholder:** whether and how to send changes.
+Bug reports and ideas are welcome as [issues](https://github.com/nixiso/kraal/issues). Before you work on a larger change, please open an issue to discuss it first. Changes you send are shared under the same MIT licence as Kraal.
 
 ## Source files
 
