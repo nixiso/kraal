@@ -151,7 +151,22 @@ It builds the release version and writes `target\installer\KraalSetup.exe`. The 
 
 ## Making a release
 
-> 🚧 **Placeholder:** to be written with the automated releases.
+GitHub builds the installer. The instructions it follows are in [.github/workflows/build.yml](.github/workflows/build.yml).
+
+1. Change `version` in `Cargo.toml`. Use three numbers, such as `0.2.0`, with nothing after them.
+2. Run the checks above. They also put the new version in `Cargo.lock`.
+3. Commit both files and push. Wait for the green tick in the repository's **Actions** tab.
+4. Tag that commit with the same version, and push the tag:
+
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+5. When the build is done, open **Releases** on GitHub. The new release is a draft that only the repository's owner and collaborators can see.
+6. Edit the notes. For a test version, tick **Set as a pre-release**. Then choose **Publish release**.
+
+If a check fails, no release is made. Never move a tag that people may have downloaded from: fix the problem and use the next version number.
 
 ## Contributing
 
