@@ -16,6 +16,7 @@ Every requirement in section 2 of the [spec](kraal-spec.md).
 | Back after Explorer restarts | Task Manager > Windows Explorer > Restart. The tray icon and all fences return | owner (one fence, before the tray icon) |
 | No taskbar button or Alt+Tab entry | Press Alt+Tab | |
 | Create, rename, move, resize, lock, remove | Title bar menu and dragging | auto |
+| Roll up to the title, and open again | Double-click the title bar, also near the bottom of the screen and over other fences | auto |
 | Renaming keeps the folder name | Rename, then choose Open folder | auto |
 | Removing keeps the folder and files | Remove, then look in File Explorer | auto |
 | Desktop icons unchanged | Compare the desktop with Kraal open and closed | |

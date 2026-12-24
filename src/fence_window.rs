@@ -11,18 +11,20 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, HTBORDER, HTCAPTION, HTCLIENT, HTLEFT, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA,
-    LoadCursorW, NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SC_CLOSE, SPI_GETNONCLIENTMETRICS, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPOS, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
-    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBORDER, HTCAPTION, HTCLIENT, HTLEFT,
+    HWND_BOTTOM, IDC_ARROW, LWA_ALPHA, LoadCursorW, NONCLIENTMETRICSW, PostMessageW, RegisterClassW, SC_CLOSE,
+    SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPOS, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_MOVING, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -137,7 +139,6 @@ impl FenceWindow {
     /// Creates and shows a fence. `owner` is the desktop window. Call
     /// [`close`](Self::close) before dropping the result.
     pub fn create(record: Fence, common: Common, display: Display, owner: HWND) -> Result<Rc<Self>> {
-        let bounds = place_for(&record, &display).bounds(display.area, display.dpi, common.grid_spacing);
         let fence = Rc::new(Self {
             common: RefCell::new(common),
             record: RefCell::new(record),
@@ -148,12 +149,13 @@ impl FenceWindow {
             folder_state: Cell::new(FolderState::Checking),
             check_is_running: Cell::new(false),
             closing: Cell::new(false),
-            bounds: Cell::new(bounds),
+            bounds: Cell::default(),
             drag: Cell::new(None),
             press: Cell::new(None),
             grid: RefCell::new(None),
             rename_box: RefCell::new(None),
         });
+        fence.bounds.set(fence.wanted_bounds());
         if let Err(error) = fence.create_window(owner) {
             fence.close();
             return Err(error);
@@ -226,6 +228,9 @@ impl FenceWindow {
             tracing::warn!("could not change the opacity: {error}");
         }
         if common.theme != old.theme {
+            if self.is_rolled_up() {
+                self.set_bounds(self.wanted_bounds());
+            }
             if let Some(view) = self.view() {
                 view.set_area(self.view_area()); // The title bar may have a new height.
             }
@@ -372,8 +377,69 @@ impl FenceWindow {
         self.view.borrow().clone()
     }
 
-    pub fn bounds(&self) -> Rect {
-        self.bounds.get()
+    pub fn is_rolled_up(&self) -> bool {
+        self.record.borrow().rolled_up
+    }
+
+    /// The room the fence needs when it is not rolled up.
+    pub fn full_bounds(&self) -> Rect {
+        let display = self.display.get();
+        let place = place_for(&self.record.borrow(), &display);
+        place.bounds(display.area, display.dpi, self.common().grid_spacing)
+    }
+
+    /// Where the fence belongs, going by its record.
+    fn wanted_bounds(&self) -> Rect {
+        if !self.is_rolled_up() {
+            return self.full_bounds();
+        }
+        let display = self.display.get();
+        let height = self.scaled(self.theme().title_bar_height());
+        place_for(&self.record.borrow(), &display).rolled_up_bounds(display.area, display.dpi, height)
+    }
+
+    /// Shows only the title bar, or the whole fence again.
+    fn toggle_rolled_up(&self) {
+        let rolled_up = !self.is_rolled_up();
+        self.record.borrow_mut().rolled_up = rolled_up;
+        // Taken from the view first, or keys such as Delete would still act on
+        // files that can no longer be seen.
+        // SAFETY: same thread that created the window.
+        let _ = unsafe { SetFocus(Some(self.window.get())) };
+        self.set_bounds(self.wanted_bounds());
+        self.raise_above_other_fences();
+        if !rolled_up && let Some(view) = self.view() {
+            view.focus();
+        }
+        self.repaint();
+    }
+
+    /// An open fence may cover others that are rolled up. Moves those to the
+    /// bottom instead of raising this one, so that no fence can end up in front
+    /// of a normal window.
+    fn raise_above_other_fences(&self) {
+        // SAFETY: only looks up windows and changes their order. Nothing is
+        // borrowed while the other fences handle the messages this sends.
+        unsafe {
+            let mut others = Vec::new();
+            let mut last = None;
+            // Finds them from top to bottom.
+            while let Ok(window) = FindWindowExW(None, last, w!("KraalFence"), None) {
+                // Another copy of Kraal may have fences too.
+                let is_ours = GetWindowThreadProcessId(window, None) == GetCurrentThreadId();
+                if is_ours && window == self.window.get() && others.is_empty() {
+                    return; // Already in front of the others.
+                }
+                if is_ours && window != self.window.get() {
+                    others.push(window);
+                }
+                last = Some(window);
+            }
+            let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            for window in others {
+                let _ = SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+            }
+        }
     }
 
     fn scaled(&self, logical: u32) -> i32 {
@@ -402,8 +468,7 @@ impl FenceWindow {
     /// left alone, so changing back restores it exactly.
     pub fn display_changed(&self, display: Display) {
         self.display.set(display);
-        let place = place_for(&self.record.borrow(), &display);
-        self.set_bounds(place.bounds(display.area, display.dpi, self.common().grid_spacing));
+        self.set_bounds(self.wanted_bounds());
         if let Some(view) = self.view() {
             view.set_area(self.view_area());
         }
@@ -425,12 +490,19 @@ impl FenceWindow {
     }
 
     fn end_drag(&self) {
-        self.drag.set(None);
+        let started_at = self.drag.take().map(|drag| drag.bounds);
         // Taken out first, so the borrow has ended when the window is destroyed.
         let grid = self.grid.borrow_mut().take();
         drop(grid);
+        let mut bounds = self.bounds.get();
+        if started_at == Some(bounds) {
+            return; // Only a click.
+        }
+        if self.is_rolled_up() {
+            bounds.bottom = bounds.top + self.full_bounds().height();
+        }
         let display = self.display.get();
-        let place = Place::new(self.bounds.get(), display.area, display.dpi);
+        let place = Place::new(bounds, display.area, display.dpi);
         self.record.borrow_mut().places.insert(display.key(), place);
     }
 
@@ -476,6 +548,9 @@ impl FenceWindow {
 
     /// Tells the system which part of the fence is at a screen position.
     fn hit_test(&self, x: i32, y: i32) -> u32 {
+        if self.is_rolled_up() {
+            return HTCAPTION; // Only the title bar is there, and it has a fixed size.
+        }
         let bounds = self.bounds.get();
         let (x, y) = (x - bounds.left, y - bounds.top);
         let (border, corner) = (self.scaled(GRIP), self.scaled(CORNER_GRIP));
@@ -500,8 +575,13 @@ impl FenceWindow {
     }
 
     /// The part of the window below the title bar and inside the resize grips.
+    /// Rolling up leaves it alone: the view is then cut off by the window's edge,
+    /// and keeps its scroll position.
     fn view_area(&self) -> RECT {
-        let area = self.client_area();
+        let mut area = self.client_area();
+        if self.is_rolled_up() {
+            area.bottom = self.full_bounds().height();
+        }
         let grip = self.scaled(GRIP);
         let top = self.scaled(self.theme().title_bar_height());
         RECT {
@@ -524,7 +604,8 @@ impl FenceWindow {
             bottom: area.bottom - outline,
         };
         let title = RECT {
-            bottom: self.scaled(self.theme().title_bar_height()),
+            // Leaves room for the outline when the fence is rolled up.
+            bottom: self.scaled(self.theme().title_bar_height()).min(inside.bottom),
             ..inside
         };
 
@@ -748,6 +829,18 @@ impl FenceWindow {
                 self.press.set(Some(point_from(lparam.0)));
                 None // The default handling starts the move or resize.
             }
+            WM_NCLBUTTONDBLCLK => {
+                if wparam.0 as u32 == HTCAPTION {
+                    self.toggle_rolled_up();
+                }
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                if wparam.0 & 0xFFFF != 0 {
+                    self.raise_above_other_fences();
+                }
+                None // The default handling sets the keyboard focus.
+            }
             WM_NCRBUTTONUP => {
                 self.show_menu(point_from(lparam.0));
                 Some(LRESULT(0))
@@ -796,7 +889,7 @@ impl FenceWindow {
                 Some(LRESULT(0))
             }
             WM_SETFOCUS => {
-                if let Some(view) = self.view() {
+                if let Some(view) = self.view().filter(|_| !self.is_rolled_up()) {
                     view.focus();
                 }
                 Some(LRESULT(0))

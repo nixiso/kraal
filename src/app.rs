@@ -10,9 +10,10 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
+use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY, NIN_SELECT, NINF_KEY, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetShellWindow, KillTimer, MSG,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
@@ -108,9 +109,12 @@ fn run_with_ole(options: Options) -> Result<()> {
     let Some(layout) = load_or_explain::<LayoutFile>(&layout_path) else {
         return Ok(());
     };
-    let Some(settings) = load_or_explain::<Settings>(&settings_path) else {
+    let Some(mut settings) = load_or_explain::<Settings>(&settings_path) else {
         return Ok(());
     };
+    if settings.default_folder.as_os_str().is_empty() {
+        settings.default_folder = documents_folder()?.join("Kraal");
+    }
     tracing::info!("{} fences in {}", layout.fences.len(), layout_path.display());
 
     fence_window::register_class()?;
@@ -166,6 +170,19 @@ fn run_with_ole(options: Options) -> Result<()> {
     let tray_icon = app.tray_icon.take();
     drop(tray_icon);
     Ok(())
+}
+
+/// The user's Documents folder, which may have been moved to another drive.
+fn documents_folder() -> Result<PathBuf> {
+    // SAFETY: the returned string is copied before it is freed with the
+    // matching function.
+    unsafe {
+        // Without checking that it exists: creating a folder there does that.
+        let path = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DONT_VERIFY, None)?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(text?.into())
+    }
 }
 
 /// Going on after a failure would mean starting again from nothing, so the
@@ -475,7 +492,7 @@ impl App {
     fn add(&self, folders: Vec<PathBuf>) {
         self.set_hidden(false); // Or the new fence would seem to be missing.
         let display = self.display.get();
-        let taken: Vec<Rect> = self.fences().iter().map(|fence| fence.bounds()).collect();
+        let taken: Vec<Rect> = self.fences().iter().map(|fence| fence.full_bounds()).collect();
         let scaled = |logical| snapping::scale(logical, display.dpi);
         let smallest = MinimumSize {
             width: scaled(SMALLEST_NEW_WIDTH),
@@ -495,6 +512,7 @@ impl App {
                 title: folders::title_for(&folder),
                 folder,
                 locked: false,
+                rolled_up: false,
                 view: ViewSettings::default(),
                 places: BTreeMap::from([(display.key(), place)]),
             };

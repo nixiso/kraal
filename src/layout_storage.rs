@@ -35,6 +35,9 @@ pub struct Fence {
     pub folder: PathBuf,
     #[serde(default)]
     pub locked: bool,
+    /// Only the title bar shows. The places still hold the full height.
+    #[serde(default)]
+    pub rolled_up: bool,
     #[serde(default)]
     pub view: ViewSettings,
     /// One position for each primary display resolution, keyed like `1920x1080`.
@@ -83,6 +86,19 @@ impl Place {
             1
         };
         snapping::fit(bounds, area, spacing)
+    }
+
+    /// Where the title bar goes while the fence is rolled up. It can be lower
+    /// than the whole fence could. `height` is in physical pixels.
+    pub fn rolled_up_bounds(self, area: Rect, dpi: u32, height: i32) -> Rect {
+        let [left, top, width] = [self.left, self.top, self.width].map(|n| snapping::rescale(n, self.dpi, dpi));
+        let bounds = Rect {
+            left: area.left + left,
+            top: area.top + top,
+            right: area.left + left + width,
+            bottom: area.top + top + height,
+        };
+        snapping::fit(bounds, area, 1)
     }
 }
 
@@ -183,6 +199,28 @@ mod tests {
         );
         // The saved place has not changed, so going back restores it exactly.
         assert_eq!(place.bounds(AREA, 96, 40), bounds);
+    }
+
+    #[test]
+    fn a_title_bar_near_the_bottom_unrolls_upwards_and_rolls_back() {
+        let place = Place {
+            left: 40,
+            top: 960,
+            width: 520,
+            height: 360,
+            dpi: 96,
+        };
+        let rolled_up = place.rolled_up_bounds(AREA, 96, 28);
+        assert_eq!((rolled_up.top, rolled_up.width(), rolled_up.height()), (960, 520, 28));
+        let full = place.bounds(AREA, 96, 40);
+        assert_eq!(full.height(), 360);
+        assert!(full.bottom <= AREA.bottom);
+    }
+
+    #[test]
+    fn a_layout_from_before_rolling_up_still_loads() {
+        let fence: Fence = serde_json::from_str(r#"{"title": "A", "folder": "C:\\A", "places": {}}"#).unwrap();
+        assert!(!fence.rolled_up);
     }
 
     #[test]

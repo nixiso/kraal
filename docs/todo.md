@@ -9,12 +9,13 @@ Requested by the owner:
 - [x] **Bold titles.** Built 24 December 2026.
 - [x] **Theme definitions and customization.** Built 24 December 2026. Let people define their own themes, not just pick Dark grey, Black or Light. A friend will be trying Kraal and may want a different look.
   - Decided: one JSON file for each theme, reached from the tray menu. A theme covers colours, title font and outline. Opacity stays a separate setting.
+- [x] **Roll up.** Double-click a title bar. Built 24 December 2026.
 
 ## Before sending it to a friend
 
 Suggested by Claude, not yet agreed:
 
-- [ ] **Default folder.** It is set to `D:\GoogleDrive\Desktop Portals` in `src/settings.rs`. On a PC without that drive, the first "New fence" fails with "not available". Choose a default that exists everywhere, or ask on the first run.
+- [x] **Default folder.** New installs use `Documents\Kraal`. Built 24 December 2026.
 - [ ] **How to send it.** A plain `kraal.exe` or an installer. Check whether it needs the Visual C++ runtime on a PC without developer tools. Windows may also warn about an unsigned program.
 
 ## Checks still open for version 1

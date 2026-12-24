@@ -14,7 +14,8 @@ use crate::theme::ThemeChoice;
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
-    /// Where new fences get their folders.
+    /// Where new fences get their folders. Empty until the app fills in the
+    /// usual place, because finding the Documents folder needs Win32.
     pub default_folder: PathBuf,
     pub theme: ThemeChoice,
     pub opacity_percent: u8,
@@ -26,7 +27,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             schema_version: Self::VERSION,
-            default_folder: PathBuf::from(r"D:\GoogleDrive\Desktop Portals"),
+            default_folder: PathBuf::new(),
             theme: ThemeChoice::default(),
             opacity_percent: 85,
             grid_spacing: 40,

@@ -16,7 +16,7 @@ kraal
 
 This builds the release version and puts it in `%USERPROFILE%\.cargo\bin`. Exit Kraal before installing again.
 
-The first run asks for a name, then creates that folder in the default folder and shows it in a fence. If the folder exists, it is used as it is.
+The first run asks for a name, then creates that folder in the default folder, `Documents\Kraal`, and shows it in a fence. If the folder exists, it is used as it is.
 Fences sit behind other windows. Press Win+D to see them.
 
 For development, use `cargo run`, which also shows a log.
@@ -25,6 +25,7 @@ For development, use `cargo run`, which also shows a log.
 
 - **Right-click the title bar** for the view, sorting, rename, lock, new fence, remove and exit.
 - **Add fences for all folders** in that menu adds a fence for each folder in the default folder that has none yet.
+- **Double-click the title bar** to roll a fence up, so that only its title shows. Double-click again to open it.
 - Drag the title bar to move a fence. Drag an edge or corner to resize it.
 - Fences snap to a grid, which shows while you drag. Hold Alt to place one freely, or press Esc to cancel.
 - Renaming changes only the title. Removing a fence keeps its folder and files.
@@ -65,7 +66,7 @@ To try things without touching your real settings and layout:
 cargo run -- --data-folder "$env:TEMP\kraal-data"
 ```
 
-New fences still get their folders in `D:\GoogleDrive\Desktop Portals` until you change the default folder in that copy's settings.
+New fences get their folders in `Documents\Kraal` until you change the default folder in that copy's settings.
 
 ## Checks
 

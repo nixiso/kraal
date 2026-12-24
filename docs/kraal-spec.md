@@ -16,7 +16,7 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 
 **In version 1:** fences, folder links, Explorer views, dark theme, snap to grid, saved layouts, tray menu.
 
-**Not in version 1:** automatic sorting rules, roll-up, quick hide, desktop pages, cloud sync of settings, secondary monitors, hiding desktop icons.
+**Not in version 1:** automatic sorting rules, quick hide, desktop pages, cloud sync of settings, secondary monitors, hiding desktop icons.
 
 ## 2. Requirements
 
@@ -26,13 +26,14 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 - Primary display only. Behind normal application windows. Still visible after Win+D.
 - No taskbar button and no Alt+Tab entry.
 - Create, rename, move, resize, lock and remove.
+- Double-clicking the title bar rolls the fence up to just its title, and opens it again. Remembered after a restart.
 - Renaming changes the title only, not the folder.
 - Removing a fence never deletes its folder or files.
 - Normal desktop icons are left as they are.
 
 ### Folder links
 - Each fence shows one folder.
-- A new fence creates a folder under `D:\GoogleDrive\Desktop Portals` by default. If that folder exists, link to it.
+- A new fence creates a folder under `Documents\Kraal` by default. If that folder exists, link to it.
 - A fence can instead link to any existing folder.
 - Google Drive is in mirror mode, so files are local.
 - If a folder is unavailable, show a message and keep the fence's settings.
@@ -55,7 +56,7 @@ Kraal is a small Windows app. It shows folders as framed, translucent panels ("f
 
 ### Settings and persistence
 - Tray menu: new fence, lock all, show or hide all, settings, exit.
-- Settings submenu: default folder, theme, opacity, grid spacing, start with Windows. No separate settings window in version 1.
+- Settings submenu: default folder, theme (built in, or the user's own from a JSON file), opacity, grid spacing, start with Windows. No separate settings window in version 1.
 - Fence title-bar right-click: view, sort, rename, lock, open folder, remove.
 - Store settings and layouts as readable JSON in `%APPDATA%\Kraal`, with a schema version. Write atomically. Keep a backup, and never overwrite an unreadable file with defaults.
 - Keep a separate position and size for each fence per primary display resolution. The fences themselves are shared, so adding or removing one applies everywhere.
