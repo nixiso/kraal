@@ -73,7 +73,9 @@ Kraal keeps a backup of the settings and layout. If a file is damaged, Kraal use
 
 ## Updating and uninstalling
 
-> 🚧 **Placeholder:** to be written with the installer.
+**To update**, download the new installer and run it. It closes Kraal, replaces it, and offers to start it again. Your kraals, settings and themes stay as they are.
+
+**To uninstall**, open Windows **Settings > Apps > Installed apps**, find Kraal and choose **Uninstall**. Your folders and files are never touched. Your settings, layout and themes also stay, in case you come back. To remove those too, delete the folder `%APPDATA%\Kraal`.
 
 ## Help and problems
 
@@ -137,9 +139,19 @@ After adding or updating a library, or updating Rust, write the licence notices 
 pwsh tools/third-party-notices.ps1
 ```
 
+## Build the installer
+
+This needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and PowerShell 7:
+
+```powershell
+pwsh tools/build-installer.ps1
+```
+
+It builds the release version and writes `target\installer\KraalSetup.exe`. The version number comes from `Cargo.toml`. The installer script is [installer/kraal.iss](installer/kraal.iss).
+
 ## Making a release
 
-> 🚧 **Placeholder:** to be written with the installer and the automated releases.
+> 🚧 **Placeholder:** to be written with the automated releases.
 
 ## Contributing
 

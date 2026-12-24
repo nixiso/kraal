@@ -16,7 +16,7 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY, NIN_SELECT, NINF_KEY, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetShellWindow, KillTimer, MSG,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
     WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_KEYFIRST, WM_KEYLAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
     WS_POPUP,
 };
@@ -710,8 +710,13 @@ unsafe extern "system" fn controller_procedure(window: HWND, message: u32, wpara
             WM_LINK_FOLDER => app.link_folder(),
             WM_ADD_ALL_FOLDERS => app.add_all_folders(),
             WM_REMOVE_FENCE => app.remove(HWND(wparam.0 as *mut _)),
-            // SAFETY: only ends this thread's message loop.
-            WM_EXIT => unsafe { PostQuitMessage(0) },
+            // WM_CLOSE comes from the installer, before it replaces kraal.exe. It
+            // must not reach DefWindowProcW, which would only destroy this window.
+            WM_EXIT | WM_CLOSE => {
+                // SAFETY: only ends this thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
             WM_FENCE_LOST => {
                 tracing::warn!("a fence was destroyed from outside");
                 app.schedule_restore();
