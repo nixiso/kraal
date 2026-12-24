@@ -129,6 +129,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## After changing a library
+
+After adding or updating a library, or updating Rust, write the licence notices again. This needs PowerShell 7:
+
+```powershell
+pwsh tools/third-party-notices.ps1
+```
+
 ## Making a release
 
 > 🚧 **Placeholder:** to be written with the installer and the automated releases.
@@ -166,4 +174,6 @@ The source code calls a kraal a "fence", its working name during development.
 
 # Licence
 
-> 🚧 **Placeholder:** Kraal will be released under the MIT licence.
+Kraal is free software under the [MIT licence](LICENSE). You may use, change and share it, also commercially, as long as you keep the copyright notice. It comes without any warranty.
+
+Kraal contains other open source software. Those licences are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

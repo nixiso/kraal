@@ -3,6 +3,7 @@ name = "kraal"
 version = "0.1.0"
 edition = "2024"
 description = "Shows folders as translucent panels on the Windows desktop"
+license = "MIT"
 publish = false
 
 [dependencies]
