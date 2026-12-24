@@ -5,7 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,8 +31,9 @@ use crate::layout_storage::{Fence, LayoutFile, Place, ViewSettings};
 use crate::options::Options;
 use crate::settings::Settings;
 use crate::snapping::{self, MinimumSize, Rect};
+use crate::theme::{Theme, ThemeChoice};
 use crate::tray::{self, MenuState, TrayCommand, TrayIcon, WM_TRAY};
-use crate::{autostart, folders, grid_overlay, prompt, shell_view};
+use crate::{autostart, folders, grid_overlay, prompt, shell_view, theme_files};
 
 const RESTORE_TIMER: usize = 1;
 const RESTORE_INTERVAL_MS: u32 = 500;
@@ -51,6 +54,13 @@ struct App {
     layout_path: PathBuf,
     settings_path: PathBuf,
     settings: RefCell<Settings>,
+    themes_folder: PathBuf,
+    /// The theme in use.
+    theme: RefCell<Rc<Theme>>,
+    /// When its file was last changed, as of the last load and the last look.
+    /// `None` for a theme that comes with Kraal, or a missing file.
+    theme_loaded: Cell<Option<SystemTime>>,
+    theme_seen: Cell<Option<SystemTime>>,
     /// Fences can be hidden for a while. Not saved: they are back next time.
     hidden: Cell<bool>,
     controller: HWND,
@@ -111,6 +121,10 @@ fn run_with_ole(options: Options) -> Result<()> {
     // Leaked on purpose: window procedures use it until the process ends.
     let app: &'static App = Box::leak(Box::new(App {
         display: Cell::new(Display::current(options.pretend_dpi)?),
+        themes_folder: options.data_folder.join("themes"),
+        theme: RefCell::default(),
+        theme_loaded: Cell::new(None),
+        theme_seen: Cell::new(None),
         options,
         layout_path,
         settings_path,
@@ -131,6 +145,7 @@ fn run_with_ole(options: Options) -> Result<()> {
     let icon_size = snapping::scale(16, app.display.get().dpi);
     *app.tray_icon.borrow_mut() = Some(TrayIcon::new(controller, icon_size)?);
 
+    let theme_result = app.load_theme();
     if let Err(error) = app.show_waiting() {
         // Normal when Windows starts Kraal before the desktop exists.
         tracing::info!("waiting for the desktop: {error}");
@@ -138,6 +153,9 @@ fn run_with_ole(options: Options) -> Result<()> {
     }
     // SAFETY: the controller window belongs to this thread.
     unsafe { SetTimer(Some(controller), WATCH_TIMER, WATCH_INTERVAL_MS, None) };
+    if let Err(problem) = theme_result {
+        app.ask(|| prompt::warn(&problem)); // Last, so that the fences are already there.
+    }
     if is_first_run {
         app.new_fence();
     }
@@ -177,7 +195,7 @@ impl App {
         Common {
             opacity_percent: settings.opacity_percent,
             grid_spacing: settings.grid_spacing,
-            theme: settings.theme,
+            theme: self.theme.borrow().clone(),
             hidden: self.hidden.get(),
             controller: self.controller,
         }
@@ -199,6 +217,110 @@ impl App {
         }
     }
 
+    /// Loads the theme that the settings name. On failure the current one stays,
+    /// and the error is for the user.
+    fn load_theme(&self) -> std::result::Result<(), String> {
+        let choice = self.settings.borrow().theme.clone();
+        let mut modified = None;
+        let result = match &choice {
+            ThemeChoice::Dark => Ok(Theme::default()),
+            ThemeChoice::Black => Ok(Theme::black()),
+            ThemeChoice::Light => Ok(Theme::light()),
+            ThemeChoice::File(name) => {
+                // Read before the file, so that a change in between is noticed.
+                modified = theme_files::modified(&self.themes_folder, name);
+                theme_files::load(&self.themes_folder, name).map_err(|error| {
+                    let path = theme_files::path_of(&self.themes_folder, name);
+                    format!(
+                        "Kraal could not use the theme \"{name}\".\n\n{}\n\n{error}",
+                        path.display()
+                    )
+                })
+            }
+        };
+        // Also after a failure, so that each mistake is reported only once.
+        self.theme_loaded.set(modified);
+        self.theme_seen.set(modified);
+        *self.theme.borrow_mut() = Rc::new(result?);
+        Ok(())
+    }
+
+    /// Changes to another theme, unless it cannot be used.
+    fn choose_theme(&self, choice: ThemeChoice) {
+        let old = std::mem::replace(&mut self.settings.borrow_mut().theme, choice.clone());
+        match self.load_theme() {
+            Ok(()) => self.change_settings(|settings| settings.theme = choice),
+            Err(problem) => {
+                self.settings.borrow_mut().theme = old;
+                // Watch the old theme's file again. What is wrong with it, if
+                // anything, has been reported before.
+                let _ = self.load_theme();
+                self.update_fences();
+                self.ask(|| prompt::warn(&problem));
+            }
+        }
+    }
+
+    /// Applies a theme file that the user has just saved.
+    fn check_theme(&self) {
+        let ThemeChoice::File(name) = self.settings.borrow().theme.clone() else {
+            return;
+        };
+        let modified = theme_files::modified(&self.themes_folder, &name);
+        // Wait until the file stays the same for one interval, because some
+        // editors write it in steps. A missing file keeps the current theme.
+        let is_settled = self.theme_seen.replace(modified) == modified;
+        if modified.is_none() || !is_settled || modified == self.theme_loaded.get() || self.question_is_open.get() {
+            return;
+        }
+        match self.load_theme() {
+            Ok(()) => {
+                tracing::info!("theme reloaded");
+                self.update_fences();
+            }
+            Err(problem) => self.ask(|| prompt::warn(&problem)),
+        }
+    }
+
+    /// Saves the current theme under a new name, uses it, and opens it.
+    fn new_theme(&self) {
+        let mut created = None;
+        self.ask(|| {
+            while let Some(name) = prompt::ask_name("New theme", "Name of the theme:") {
+                let theme = self.theme.borrow().clone();
+                match theme_files::create(&self.themes_folder, &name, &theme) {
+                    Ok(name) => {
+                        created = Some(name);
+                        return;
+                    }
+                    Err(problem) => prompt::warn(&problem),
+                }
+            }
+        });
+        if let Some(name) = created {
+            self.choose_theme(ThemeChoice::File(name.clone()));
+            self.edit_theme(&name);
+        }
+    }
+
+    /// Opens a theme file in Notepad. Many PCs have no program set for JSON.
+    fn edit_theme(&self, name: &str) {
+        let path = theme_files::path_of(&self.themes_folder, name);
+        if let Err(error) = Command::new("notepad.exe").arg(&path).spawn() {
+            prompt::warn(&format!("Could not open {}.\n\n{error}", path.display()));
+        }
+    }
+
+    fn open_themes_folder(&self) {
+        match fs::create_dir_all(&self.themes_folder) {
+            Ok(()) => shell_view::open_folder(&self.themes_folder),
+            Err(error) => prompt::warn(&format!(
+                "Could not create {}.\n\n{error}",
+                self.themes_folder.display()
+            )),
+        }
+    }
+
     fn set_hidden(&self, hidden: bool) {
         self.hidden.set(hidden);
         self.update_fences();
@@ -207,8 +329,10 @@ impl App {
     fn show_tray_menu(&self, at: POINT) {
         let fences = self.fences();
         let settings = self.settings.borrow().clone();
+        let themes = theme_files::list(&self.themes_folder);
         let state = MenuState {
             settings: &settings,
+            themes: &themes,
             has_fences: !fences.is_empty(),
             all_locked: fences.iter().all(|fence| fence.record().locked),
             hidden: self.hidden.get(),
@@ -237,7 +361,10 @@ impl App {
                     self.change_settings(|settings| settings.default_folder = folder);
                 }
             }),
-            TrayCommand::Theme(theme) => self.change_settings(|settings| settings.theme = theme),
+            TrayCommand::Theme(theme) => self.choose_theme(theme),
+            TrayCommand::NewTheme => self.new_theme(),
+            TrayCommand::EditTheme(name) => self.edit_theme(&name),
+            TrayCommand::OpenThemesFolder => self.open_themes_folder(),
             TrayCommand::Opacity(percent) => self.change_settings(|settings| settings.opacity_percent = percent),
             TrayCommand::GridSpacing(spacing) => self.change_settings(|settings| settings.grid_spacing = spacing),
             TrayCommand::StartWithWindows(on) => {
@@ -284,7 +411,7 @@ impl App {
     /// Asks for a name and adds a fence with that folder.
     fn new_fence(&self) {
         self.ask(|| {
-            while let Some(name) = prompt::ask_name() {
+            while let Some(name) = prompt::ask_name("New fence", "Name of the fence and its folder:") {
                 let default_folder = self.settings.borrow().default_folder.clone();
                 match folders::create(&default_folder, &name) {
                     Ok(folder) => return self.add(vec![folder]),
@@ -429,6 +556,7 @@ impl App {
 
     fn watch(&self) {
         self.check_display();
+        self.check_theme();
         self.save();
         self.ticks.set(self.ticks.get().wrapping_add(1));
         if self.ticks.get().is_multiple_of(FOLDER_CHECK_EVERY) {

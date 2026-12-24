@@ -50,7 +50,7 @@ pub struct Builder<C> {
     commands: Vec<C>,
 }
 
-impl<C: Copy> Builder<C> {
+impl<C: Clone> Builder<C> {
     pub fn new() -> Self {
         Self { commands: Vec::new() }
     }
@@ -75,13 +75,18 @@ impl<C: Copy> Builder<C> {
         };
         chosen
             .checked_sub(1)
-            .and_then(|index| self.commands.get(index).copied())
+            .and_then(|index| self.commands.get(index).cloned())
     }
 }
 
 pub fn new_menu() -> Result<Menu> {
     // SAFETY: no arguments, and the result is owned by `Menu`.
     unsafe { CreatePopupMenu() }.map(Menu)
+}
+
+/// For names chosen by the user: a single & would underline the next letter.
+pub fn literal(text: &str) -> String {
+    text.replace('&', "&&")
 }
 
 fn append(menu: &Menu, flags: MENU_ITEM_FLAGS, id: usize, text: &str) -> Result<()> {

@@ -42,9 +42,9 @@ pub fn confirm(text: &str) -> bool {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Kraal"), style) == IDOK }
 }
 
-/// Asks for the name of a new fence. `None` means cancelled.
-pub fn ask_name() -> Option<String> {
-    let template = name_dialog();
+/// Asks for a name. `None` means cancelled.
+pub fn ask_name(title: &str, label: &str) -> Option<String> {
+    let template = name_dialog(title, label);
     let mut answer: Option<String> = None;
     // SAFETY: the template is laid out as documented and aligned to 4 bytes.
     // `answer` outlives the dialog, which is the only user of the pointer.
@@ -92,7 +92,7 @@ unsafe extern "system" fn name_procedure(dialog: HWND, message: u32, wparam: WPA
 
 /// Builds the dialog in memory, which avoids needing a resource compiler.
 /// Stored as `u32` because Windows requires 4-byte alignment.
-fn name_dialog() -> Vec<u32> {
+fn name_dialog(title: &str, label: &str) -> Vec<u32> {
     let mut words: Vec<u16> = Vec::new();
     let style = WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0;
     let dialog_style = (DS_SETFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND) as u32;
@@ -101,7 +101,7 @@ fn name_dialog() -> Vec<u32> {
     words.push(4); // Number of controls.
     words.extend([0, 0, 220, 66]); // Position and size in dialog units.
     words.extend([0, 0]); // No menu, default class.
-    push_text(&mut words, "New fence");
+    push_text(&mut words, title);
     words.push(9); // Font size.
     push_text(&mut words, "Segoe UI");
 
@@ -109,7 +109,6 @@ fn name_dialog() -> Vec<u32> {
     const EDIT: u16 = 0x81;
     const LABEL: u16 = 0x82;
     let field = WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
-    let label = "Name of the fence and its folder:";
     control(&mut words, LABEL, 0, [8, 8, 204, 10], -1, label);
     control(&mut words, EDIT, field, [8, 20, 204, 13], NAME_FIELD, "");
     let default = WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32;

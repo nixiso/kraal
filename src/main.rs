@@ -20,6 +20,7 @@ mod settings;
 mod shell_view;
 mod snapping;
 mod theme;
+mod theme_files;
 mod tray;
 
 fn main() {

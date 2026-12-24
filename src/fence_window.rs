@@ -6,8 +6,9 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreateSolidBrush, DC_BRUSH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HDC, HFONT, InvalidateRect,
-    PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
+    DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_NORMAL, FillRect, GetStockObject, HDC,
+    HFONT, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
@@ -32,7 +33,7 @@ use crate::menu::{self, Command};
 use crate::rename_box::{RenameBox, WM_RENAME_DONE};
 use crate::shell_view::{self, ShellView, WM_OPEN_FOLDER, WM_VIEW_READY};
 use crate::snapping::{self, Edges, MinimumSize, Rect, scale};
-use crate::theme::{Palette, Theme};
+use crate::theme::Theme;
 
 // Messages to the app's controller window. `wparam` is the fence's window.
 /// Something else destroyed the fence.
@@ -56,8 +57,6 @@ const WM_FOLDER_CHECKED: u32 = WM_APP + 4;
 // Sizes in logical pixels.
 pub const WIDTH: u32 = 520;
 pub const HEIGHT: u32 = 360;
-const TITLE_HEIGHT: u32 = 28;
-const OUTLINE_WIDTH: u32 = 1;
 /// How far from the edge the mouse can grab the fence to resize it.
 const GRIP: u32 = 5;
 const CORNER_GRIP: u32 = 16;
@@ -65,12 +64,12 @@ const MINIMUM_WIDTH: u32 = 120;
 const MINIMUM_HEIGHT: u32 = 80;
 
 /// The same for every fence.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Common {
     pub opacity_percent: u8,
     /// In logical pixels.
     pub grid_spacing: u32,
-    pub theme: Theme,
+    pub theme: Rc<Theme>,
     pub hidden: bool,
     pub controller: HWND,
 }
@@ -91,7 +90,7 @@ struct Drag {
 }
 
 pub struct FenceWindow {
-    common: Cell<Common>,
+    common: RefCell<Common>,
     /// What gets saved. Kept up to date as the user changes things.
     record: RefCell<Fence>,
     display: Cell<Display>,
@@ -140,7 +139,7 @@ impl FenceWindow {
     pub fn create(record: Fence, common: Common, display: Display, owner: HWND) -> Result<Rc<Self>> {
         let bounds = place_for(&record, &display).bounds(display.area, display.dpi, common.grid_spacing);
         let fence = Rc::new(Self {
-            common: Cell::new(common),
+            common: RefCell::new(common),
             record: RefCell::new(record),
             display: Cell::new(display),
             window: Cell::new(HWND::default()),
@@ -200,13 +199,13 @@ impl FenceWindow {
     }
 
     fn apply_opacity(&self) -> Result<()> {
-        let alpha = (u32::from(self.common.get().opacity_percent) * 255 / 100) as u8;
+        let alpha = (u32::from(self.common().opacity_percent) * 255 / 100) as u8;
         // SAFETY: a stale handle only makes this fail.
         unsafe { SetLayeredWindowAttributes(self.window.get(), COLORREF(0), alpha, LWA_ALPHA) }
     }
 
     fn apply_visibility(&self) {
-        let how = if self.common.get().hidden {
+        let how = if self.common().hidden {
             SW_HIDE
         } else {
             SW_SHOWNOACTIVATE
@@ -217,7 +216,7 @@ impl FenceWindow {
 
     /// Takes over changed settings at once.
     pub fn settings_changed(&self, common: Common) {
-        let old = self.common.replace(common);
+        let old = self.common.replace(common.clone());
         if common.hidden != old.hidden {
             self.apply_visibility();
         }
@@ -227,6 +226,9 @@ impl FenceWindow {
             tracing::warn!("could not change the opacity: {error}");
         }
         if common.theme != old.theme {
+            if let Some(view) = self.view() {
+                view.set_area(self.view_area()); // The title bar may have a new height.
+            }
             self.apply_colours();
             self.repaint();
         }
@@ -236,13 +238,18 @@ impl FenceWindow {
         self.record.borrow_mut().locked = locked;
     }
 
-    fn palette(&self) -> Palette {
-        self.common.get().theme.palette()
+    /// A copy, so that no borrow is held while other code runs.
+    fn common(&self) -> Common {
+        self.common.borrow().clone()
+    }
+
+    fn theme(&self) -> Rc<Theme> {
+        self.common.borrow().theme.clone()
     }
 
     fn apply_colours(&self) {
         if let Some(view) = self.view().filter(|_| self.view_is_ready.get())
-            && let Err(error) = view.apply_colours(self.window.get(), self.palette())
+            && let Err(error) = view.apply_colours(self.window.get(), &self.theme())
         {
             tracing::warn!("could not change the colours: {error}");
         }
@@ -297,7 +304,7 @@ impl FenceWindow {
         let settings = self.record.borrow().view.clone();
         let result = view
             .apply(&settings, self.display.get().dpi)
-            .and_then(|()| view.apply_colours(self.window.get(), self.palette()));
+            .and_then(|()| view.apply_colours(self.window.get(), &self.theme()));
         if let Err(error) = result {
             tracing::warn!("could not apply the view settings: {error}");
         }
@@ -396,7 +403,7 @@ impl FenceWindow {
     pub fn display_changed(&self, display: Display) {
         self.display.set(display);
         let place = place_for(&self.record.borrow(), &display);
-        self.set_bounds(place.bounds(display.area, display.dpi, self.common.get().grid_spacing));
+        self.set_bounds(place.bounds(display.area, display.dpi, self.common().grid_spacing));
         if let Some(view) = self.view() {
             view.set_area(self.view_area());
         }
@@ -438,7 +445,7 @@ impl FenceWindow {
         let cursor = cursor_position()?;
         // SAFETY: only reads the state of a key.
         let alt_is_down = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) } < 0;
-        let grid_spacing = self.scaled(self.common.get().grid_spacing);
+        let grid_spacing = self.scaled(self.common().grid_spacing);
         self.show_grid(area, grid_spacing);
 
         let spacing = if alt_is_down { 1 } else { grid_spacing };
@@ -478,7 +485,7 @@ impl FenceWindow {
         } else if edges != Edges::default() {
             // The HT codes are in the same order as the WMSZ codes.
             sizing_code(edges) - WMSZ_LEFT + HTLEFT
-        } else if y < self.scaled(TITLE_HEIGHT) {
+        } else if y < self.scaled(self.theme().title_bar_height()) {
             HTCAPTION
         } else {
             HTCLIENT
@@ -496,7 +503,7 @@ impl FenceWindow {
     fn view_area(&self) -> RECT {
         let area = self.client_area();
         let grip = self.scaled(GRIP);
-        let top = self.scaled(TITLE_HEIGHT);
+        let top = self.scaled(self.theme().title_bar_height());
         RECT {
             left: grip,
             top,
@@ -507,9 +514,9 @@ impl FenceWindow {
 
     fn paint(&self) {
         let window = self.window.get();
-        let palette = self.palette();
+        let theme = self.theme();
         let area = self.client_area();
-        let outline = self.scaled(OUTLINE_WIDTH);
+        let outline = self.scaled(self.theme().outline_width);
         let inside = RECT {
             left: outline,
             top: outline,
@@ -517,7 +524,7 @@ impl FenceWindow {
             bottom: area.bottom - outline,
         };
         let title = RECT {
-            bottom: self.scaled(TITLE_HEIGHT),
+            bottom: self.scaled(self.theme().title_bar_height()),
             ..inside
         };
 
@@ -527,9 +534,9 @@ impl FenceWindow {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(window, &mut paint);
             for (rectangle, colour) in [
-                (area, palette.outline),
-                (inside, palette.background),
-                (title, palette.title_background),
+                (area, theme.outline.for_windows()),
+                (inside, theme.background.for_windows()),
+                (title, theme.title_background.for_windows()),
             ] {
                 let brush = CreateSolidBrush(COLORREF(colour));
                 FillRect(dc, &rectangle, brush);
@@ -537,9 +544,10 @@ impl FenceWindow {
             }
 
             let font = self.title_font();
+            let message_font = CreateFontIndirectW(&self.system_fonts().lfMessageFont);
             let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(palette.title_text));
+            SetTextColor(dc, COLORREF(theme.title_text.for_windows()));
             let mut text: Vec<u16> = self.record.borrow().title.encode_utf16().collect();
             let style = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
             DrawTextW(dc, &mut text, &mut self.title_text_area(), style);
@@ -547,7 +555,8 @@ impl FenceWindow {
                 let folder = self.record.borrow().folder.display().to_string();
                 let message =
                     format!("This folder is not available:\n{folder}\n\nIt will appear here when it is back.");
-                SetTextColor(dc, COLORREF(palette.text));
+                SetTextColor(dc, COLORREF(theme.text.for_windows()));
+                SelectObject(dc, message_font.into());
                 let mut text: Vec<u16> = message.encode_utf16().collect();
                 let mut area = self.view_area();
                 area.left += self.scaled(12);
@@ -557,6 +566,7 @@ impl FenceWindow {
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font.into());
+            let _ = DeleteObject(message_font.into());
             let _ = EndPaint(window, &paint);
         }
     }
@@ -565,34 +575,60 @@ impl FenceWindow {
         let inset = self.scaled(10);
         RECT {
             left: inset,
-            top: self.scaled(OUTLINE_WIDTH),
+            top: self.scaled(self.theme().outline_width),
             right: (self.client_area().right - inset).max(inset),
-            bottom: self.scaled(TITLE_HEIGHT),
+            bottom: self.scaled(self.theme().title_bar_height()),
         }
     }
 
     /// The caller must delete the font.
     fn title_font(&self) -> HFONT {
+        let theme = self.theme();
+        let mut font = self.system_fonts().lfCaptionFont;
+        if let Some(name) = &theme.title_font {
+            // Windows picks a similar font if this one is not installed. The
+            // name must end with a 0, so the last place is never filled.
+            font.lfFaceName = [0; 32];
+            for (to, from) in font.lfFaceName[..31].iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+        }
+        if let Some(points) = theme.title_size {
+            // Negative means the size of the letters, without the line spacing.
+            // There are 72 points to the inch.
+            font.lfHeight = -((points * self.display.get().dpi + 36) / 72).cast_signed();
+        }
+        let weight = if theme.title_bold { FW_BOLD } else { FW_NORMAL };
+        font.lfWeight = weight.0 as i32;
+        // SAFETY: `font` is a local, and its name ends with a 0.
+        unsafe { CreateFontIndirectW(&font) }
+    }
+
+    /// The fonts Windows itself uses, at this display's scaling.
+    fn system_fonts(&self) -> NONCLIENTMETRICSW {
         let mut metrics = NONCLIENTMETRICSW {
             cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
         };
         // SAFETY: the call writes one NONCLIENTMETRICSW, and `metrics` is one.
-        unsafe {
-            let _ = SystemParametersInfoForDpi(
+        // On failure it stays empty, which gives a default font.
+        let _ = unsafe {
+            SystemParametersInfoForDpi(
                 SPI_GETNONCLIENTMETRICS.0,
                 metrics.cbSize,
                 Some((&raw mut metrics).cast()),
                 0,
                 self.display.get().dpi,
-            );
-            CreateFontIndirectW(&metrics.lfCaptionFont)
-        }
+            )
+        };
+        metrics
     }
 
     fn start_rename(&self) {
         let mut area = self.title_text_area();
-        area.top += self.scaled(5); // Text boxes draw their text at the top.
+        // Text boxes draw their text at the top, so start where the title does.
+        let theme = self.theme();
+        area.top = self.scaled((theme.title_bar_height() - theme.title_line_height()) / 2);
         area.bottom -= self.scaled(3);
         let title = self.record.borrow().title.clone();
         match RenameBox::open(self.window.get(), area, &title, self.title_font()) {
@@ -668,7 +704,7 @@ impl FenceWindow {
     fn tell_controller(&self, message: u32) {
         let window = WPARAM(self.window.get().0 as usize);
         // SAFETY: posting to a window handle is safe even if it has gone.
-        let _ = unsafe { PostMessageW(Some(self.common.get().controller), message, window, LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.common().controller), message, window, LPARAM(0)) };
     }
 
     /// Returns `None` for messages that need the default handling.
@@ -723,13 +759,13 @@ impl FenceWindow {
             WM_CTLCOLOREDIT => {
                 // The rename box asks for its colours.
                 let dc = HDC(wparam.0 as *mut _);
-                let palette = self.palette();
+                let theme = self.theme();
                 // SAFETY: the device context is valid for this message, and
                 // the stock brush never needs deleting.
                 let brush = unsafe {
-                    SetTextColor(dc, COLORREF(palette.title_text));
-                    SetBkColor(dc, COLORREF(palette.title_background));
-                    SetDCBrushColor(dc, COLORREF(palette.title_background));
+                    SetTextColor(dc, COLORREF(theme.title_text.for_windows()));
+                    SetBkColor(dc, COLORREF(theme.title_background.for_windows()));
+                    SetDCBrushColor(dc, COLORREF(theme.title_background.for_windows()));
                     GetStockObject(DC_BRUSH)
                 };
                 Some(LRESULT(brush.0 as isize))

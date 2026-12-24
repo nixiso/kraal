@@ -9,9 +9,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO, WM_APP};
 use windows::core::Result;
 
-use crate::menu::{Builder, new_menu, separator, submenu};
+use crate::menu::{Builder, literal, new_menu, separator, submenu};
 use crate::settings::Settings;
-use crate::theme::{self, Theme};
+use crate::theme::{self, ThemeChoice};
 
 /// Sent to the controller window when the icon is clicked. The low half of
 /// `lparam` says how, and `wparam` holds the position.
@@ -21,7 +21,7 @@ const ICON_ID: u32 = 1;
 const OPACITIES: [u8; 7] = [100, 95, 90, 85, 75, 65, 50];
 const SPACINGS: [u32; 5] = [10, 20, 40, 60, 80];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum TrayCommand {
     NewFence,
     LinkFolder,
@@ -29,7 +29,11 @@ pub enum TrayCommand {
     LockAll(bool),
     HideAll(bool),
     ChooseDefaultFolder,
-    Theme(Theme),
+    Theme(ThemeChoice),
+    NewTheme,
+    /// Open the file of the theme with this name.
+    EditTheme(String),
+    OpenThemesFolder,
     Opacity(u8),
     GridSpacing(u32),
     StartWithWindows(bool),
@@ -39,6 +43,8 @@ pub enum TrayCommand {
 /// What the menu needs to know to show the right ticks.
 pub struct MenuState<'a> {
     pub settings: &'a Settings,
+    /// The names of the user's own themes.
+    pub themes: &'a [String],
     pub has_fences: bool,
     pub all_locked: bool,
     pub hidden: bool,
@@ -170,15 +176,29 @@ pub fn show_menu(window: HWND, at: POINT, state: &MenuState) -> Result<Option<Tr
     separator(&menu)?;
 
     let options = new_menu()?;
-    // A single & would underline the next letter.
-    let folder = settings.default_folder.display().to_string().replace('&', "&&");
+    let folder = literal(&settings.default_folder.display().to_string());
     let text = format!("Default folder: {folder}...");
     builder.item(&options, &text, false, TrayCommand::ChooseDefaultFolder)?;
 
     let themes = new_menu()?;
-    for (text, theme) in theme::ALL {
+    for (text, theme) in theme::BUILT_IN {
         builder.item(&themes, text, theme == settings.theme, TrayCommand::Theme(theme))?;
     }
+    if !state.themes.is_empty() {
+        separator(&themes)?;
+    }
+    for name in state.themes {
+        let theme = ThemeChoice::File(name.clone());
+        let current = theme == settings.theme;
+        builder.item(&themes, &literal(name), current, TrayCommand::Theme(theme))?;
+    }
+    separator(&themes)?;
+    builder.item(&themes, "New theme from this one...", false, TrayCommand::NewTheme)?;
+    if let ThemeChoice::File(name) = &settings.theme {
+        let text = format!("Edit {}...", literal(name));
+        builder.item(&themes, &text, false, TrayCommand::EditTheme(name.clone()))?;
+    }
+    builder.item(&themes, "Open themes folder", false, TrayCommand::OpenThemesFolder)?;
     submenu(&options, "Theme", themes)?;
 
     let opacities = new_menu()?;

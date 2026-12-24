@@ -28,7 +28,7 @@ use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result
 
 use crate::layout_storage::{Column, DATE_MODIFIED, NAME, SIZE, Sort, TYPE, ViewMode, ViewSettings};
 use crate::snapping::rescale;
-use crate::theme::Palette;
+use crate::theme::Theme;
 
 /// Posted to the fence when the user opens a folder. `lparam` is an item ID
 /// list that the receiver passes to [`open_in_explorer`].
@@ -117,23 +117,27 @@ impl ShellView {
 
     /// Colours the list and its column header. Needed again when the view
     /// changes to details, because that creates the header.
-    pub fn apply_colours(&self, fence: HWND, palette: Palette) -> Result<()> {
-        // SAFETY: the browser is alive, the strings are static, and `palette`
+    pub fn apply_colours(&self, fence: HWND, theme: &Theme) -> Result<()> {
+        // SAFETY: the browser is alive, the strings are static, and `theme`
         // outlives EnumChildWindows, which finishes before it returns.
         unsafe {
             let visual: IVisualProperties = self.browser.GetCurrentView()?;
             for (part, colour) in [
-                (VPCF_BACKGROUND, palette.background),
-                (VPCF_TEXT, palette.text),
-                (VPCF_SUBTEXT, palette.subtext),
-                (VPCF_TEXTBACKGROUND, palette.background),
-                (VPCF_SORTCOLUMN, palette.background),
+                (VPCF_BACKGROUND, theme.background),
+                (VPCF_TEXT, theme.text),
+                (VPCF_SUBTEXT, theme.secondary_text),
+                (VPCF_TEXTBACKGROUND, theme.background),
+                (VPCF_SORTCOLUMN, theme.background),
             ] {
-                visual.SetColor(part, COLORREF(colour))?;
+                visual.SetColor(part, COLORREF(colour.for_windows()))?;
             }
-            visual.SetTheme(list_theme(&palette), PCWSTR::null())?;
+            visual.SetTheme(list_theme(theme), PCWSTR::null())?;
             // The return value carries no information for this function.
-            let _ = EnumChildWindows(Some(fence), Some(colour_child), LPARAM(&raw const palette as isize));
+            let _ = EnumChildWindows(
+                Some(fence),
+                Some(colour_child),
+                LPARAM(std::ptr::from_ref(theme) as isize),
+            );
         }
         Ok(())
     }
@@ -304,8 +308,8 @@ pub fn is_inside(fence: HWND, window: HWND) -> bool {
 }
 
 /// Scroll bars, selection and so on.
-fn list_theme(palette: &Palette) -> PCWSTR {
-    if palette.is_dark {
+fn list_theme(theme: &Theme) -> PCWSTR {
+    if theme.is_dark() {
         w!("DarkMode_Explorer")
     } else {
         w!("Explorer")
@@ -315,22 +319,22 @@ fn list_theme(palette: &Palette) -> PCWSTR {
 unsafe extern "system" fn colour_child(window: HWND, lparam: LPARAM) -> BOOL {
     let mut buffer = [0u16; 64];
     // SAFETY: the system passes a live child window, the buffer is local, and
-    // `apply_colours` passes a pointer to a live palette.
+    // `apply_colours` passes a pointer to a live theme.
     unsafe {
-        let palette = &*(lparam.0 as *const Palette);
+        let theme = &*(lparam.0 as *const Theme);
         let length = GetClassNameW(window, &mut buffer) as usize;
         let is_header = String::from_utf16_lossy(&buffer[..length]) == "SysHeader32";
-        let theme = match (is_header, palette.is_dark) {
+        let window_theme = match (is_header, theme.is_dark()) {
             (true, true) => w!("DarkMode_ItemsView"),
             (true, false) => w!("ItemsView"),
-            (false, _) => list_theme(palette),
+            (false, _) => list_theme(theme),
         };
-        let _ = SetWindowTheme(window, theme, PCWSTR::null()); // Without it, only scroll bars look wrong.
+        let _ = SetWindowTheme(window, window_theme, PCWSTR::null()); // Without it, only scroll bars look wrong.
         if is_header && let Ok(list) = GetParent(window) {
             // The dark header theme leaves the text black. The header asks its
             // parent for colours, so the list is where to answer. Adding the
             // same procedure again only replaces the colour.
-            let _ = SetWindowSubclass(list, Some(list_procedure), 1, palette.text as usize);
+            let _ = SetWindowSubclass(list, Some(list_procedure), 1, theme.text.for_windows() as usize);
         }
     }
     BOOL(1) // Keep enumerating.

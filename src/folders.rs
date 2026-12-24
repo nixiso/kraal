@@ -5,7 +5,7 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Checks a folder name against the Windows rules. The error is shown to the user.
+/// Checks a folder or file name against the Windows rules. The error is shown to the user.
 pub fn check_name(name: &str) -> Result<&str, &'static str> {
     const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
     let name = name.trim();
@@ -15,11 +15,11 @@ pub fn check_name(name: &str) -> Result<&str, &'static str> {
         rest.is_some_and(|digit| digit.len() == 1 && digit.chars().all(|c| c.is_ascii_digit() && c != '0'))
     };
     if name.is_empty() {
-        Err("Type a name for the fence.")
+        Err("Type a name.")
     } else if name.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)) {
-        Err(r#"A folder name cannot contain any of these: \ / : * ? " < > |"#)
+        Err(r#"A name cannot contain any of these: \ / : * ? " < > |"#)
     } else if name.ends_with('.') {
-        Err("A folder name cannot end with a full stop.")
+        Err("A name cannot end with a full stop.")
     } else if RESERVED.contains(&stem.as_str()) || is_port("COM") || is_port("LPT") {
         Err("Windows reserves that name. Choose another one.")
     } else if name.encode_utf16().count() > 200 {

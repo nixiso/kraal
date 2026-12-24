@@ -90,7 +90,8 @@ pub fn save<T: Versioned>(path: &Path, value: &T) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn read<T: Versioned>(path: &Path) -> Result<Option<T>, StorageError> {
+/// Reads one file, without falling back to a backup. `None` if it is missing.
+pub fn read<T: Versioned>(path: &Path) -> Result<Option<T>, StorageError> {
     #[derive(Deserialize)]
     struct VersionOnly {
         schema_version: u32,

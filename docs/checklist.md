@@ -59,6 +59,7 @@ Every requirement in section 2 of the [spec](kraal-spec.md).
 | --- | --- | --- |
 | Tray menu: new fence, lock all, show or hide all, settings, exit | Click the tray icon, with each mouse button | auto |
 | Settings: default folder, theme, opacity, grid spacing | Change each one, then exit and start again | auto (not the default folder) |
+| Own themes: create, edit with live updates, mistakes are explained | Tray > Settings > Theme > New theme from this one | auto |
 | Start with Windows, off by default | Turn it on, then sign out and in | auto (the registry entry only) |
 | Title bar menu: view, sort, rename, lock, open folder, remove | Right-click a title bar | auto |
 | Readable JSON with a version, written atomically, with a backup | Look in `%APPDATA%\Kraal` | auto |
