@@ -374,7 +374,7 @@ impl App {
             }
             TrayCommand::HideAll(hidden) => self.set_hidden(hidden),
             TrayCommand::ChooseDefaultFolder => self.ask(|| {
-                if let Some(folder) = prompt::pick_folder("Choose where new fences get their folders") {
+                if let Some(folder) = prompt::pick_folder("Choose where new kraals get their folders") {
                     self.change_settings(|settings| settings.default_folder = folder);
                 }
             }),
@@ -428,7 +428,7 @@ impl App {
     /// Asks for a name and adds a fence with that folder.
     fn new_fence(&self) {
         self.ask(|| {
-            while let Some(name) = prompt::ask_name("New fence", "Name of the fence and its folder:") {
+            while let Some(name) = prompt::ask_name("New kraal", "Name of the kraal and its folder:") {
                 let default_folder = self.settings.borrow().default_folder.clone();
                 match folders::create(&default_folder, &name) {
                     Ok(folder) => return self.add(vec![folder]),
@@ -440,7 +440,7 @@ impl App {
 
     fn link_folder(&self) {
         self.ask(|| {
-            if let Some(folder) = prompt::pick_folder("Choose a folder to show in a new fence") {
+            if let Some(folder) = prompt::pick_folder("Choose a folder to show in a new kraal") {
                 self.add(vec![folder]);
             }
         });
@@ -467,7 +467,7 @@ impl App {
             };
             if folders.is_empty() {
                 return prompt::inform(&format!(
-                    "Every folder in {} already has a fence.",
+                    "Every folder in {} already has a kraal.",
                     default_folder.display()
                 ));
             }
@@ -475,9 +475,9 @@ impl App {
             let question = format!(
                 "Add {} from {}?\n\n{}",
                 if names.len() == 1 {
-                    "1 fence".to_owned()
+                    "1 kraal".to_owned()
                 } else {
-                    format!("{} fences", names.len())
+                    format!("{} kraals", names.len())
                 },
                 default_folder.display(),
                 names.join("\n")
@@ -517,7 +517,7 @@ impl App {
                 places: BTreeMap::from([(display.key(), place)]),
             };
             if let Err(error) = self.create_fence(record) {
-                prompt::warn(&format!("Could not create the fence.\n\n{error}"));
+                prompt::warn(&format!("Could not create the kraal.\n\n{error}"));
                 break;
             }
         }
@@ -530,7 +530,7 @@ impl App {
             return;
         };
         let title = fence.record().title;
-        let question = format!("Remove the fence \"{title}\"?\n\nIts folder and files stay where they are.");
+        let question = format!("Remove the kraal \"{title}\"?\n\nIts folder and files stay where they are.");
         self.ask(|| {
             if !prompt::confirm(&question) {
                 return;

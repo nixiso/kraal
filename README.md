@@ -1,47 +1,57 @@
 # Kraal
 
-Shows folders as framed, translucent panels ("fences") on the Windows desktop.
-The spec is in [docs/kraal-spec.md](docs/kraal-spec.md).
+Kraal shows folders as framed, translucent panels on the Windows desktop. Each panel is called a kraal.
 
-**Status: milestone 4.** Every version 1 feature is built. [docs/checklist.md](docs/checklist.md) shows what has been checked.
+> 🚧 **Placeholder:** screenshot of a desktop with a few kraals.
 
-## Install
+- **[Using Kraal](#using-kraal)**: download it, install it and use it. No programming needed.
+- **[Developing Kraal](#developing-kraal)**: build it from the source code or change it.
 
-You need stable Rust (`x86_64-pc-windows-msvc`) and the Visual Studio C++ Build Tools.
+## Why "Kraal"?
 
-```powershell
-cargo install --path .
-kraal
-```
+In South Africa, a kraal is an enclosure for livestock. Farmers bring cattle, sheep and goats into the kraal to keep them safe and together. Kraal does the same for the files on your desktop. The name is a nod to South Africa's farming community and its history.
 
-This builds the release version and puts it in `%USERPROFILE%\.cargo\bin`. Exit Kraal before installing again.
+---
 
-The first run asks for a name, then creates that folder in the default folder, `Documents\Kraal`, and shows it in a fence. If the folder exists, it is used as it is.
-Fences sit behind other windows. Press Win+D to see them.
+# Using Kraal
 
-For development, use `cargo run`, which also shows a log.
+## Download and install
 
-## Using fences
+> 🚧 **Placeholder:** there is no installer to download yet. This section will have:
+> - the download link
+> - which versions of Windows are supported
+> - the installation steps
+> - what to do if Windows shows "Windows protected your PC"
 
-- **Right-click the title bar** for the view, sorting, rename, lock, new fence, remove and exit.
-- **Add fences for all folders** in that menu adds a fence for each folder in the default folder that has none yet.
-- **Double-click the title bar** to roll a fence up, so that only its title shows. Double-click again to open it.
-- Drag the title bar to move a fence. Drag an edge or corner to resize it.
-- Fences snap to a grid, which shows while you drag. Hold Alt to place one freely, or press Esc to cancel.
-- Renaming changes only the title. Removing a fence keeps its folder and files.
+## Getting started
 
-## Tray menu
+The first time you start Kraal, it asks for a name. It creates a folder with that name in `Documents\Kraal` and shows it in a kraal. If the folder already exists, Kraal uses it as it is.
 
-Click the Kraal icon in the tray to add fences, lock or hide them all, change settings, or exit.
+Kraals sit behind your other windows. Press Win+D to see them.
 
-Settings has the default folder, theme, opacity, grid spacing and **Start with Windows**. Turn that on from the installed version: Windows will start whichever copy you turned it on from.
+## Working with kraals
+
+- **Right-click the title bar** for the view, sorting, rename, lock, new kraal, remove and exit.
+- **Add kraals for all folders** in that menu adds a kraal for each folder in the default folder that has none yet.
+- **Double-click the title bar** to roll a kraal up, so that only its title shows. Double-click again to open it.
+- Drag the title bar to move a kraal. Drag an edge or corner to resize it.
+- Kraals snap to a grid, which shows while you drag. Hold Alt to place one freely, or press Esc to cancel.
+- Renaming changes only the title. Removing a kraal keeps its folder and files.
+
+## Tray menu and settings
+
+Click the Kraal icon in the tray to add kraals, lock or hide them all, change settings, or exit.
+
+**Settings** has the default folder, theme, opacity, grid spacing and **Start with Windows**.
+
+> 🚧 **Placeholder:** screenshot of the tray menu.
 
 ## Your own themes
 
 1. In the tray menu, choose **Settings > Theme > New theme from this one** and type a name. The new theme opens in Notepad.
-2. Change some values and save. The fences follow within about two seconds.
+2. Change some values and save. The kraals follow within about two seconds.
 
-If a value is wrong, Kraal says which line, and the fences keep their look until it is fixed.
+If a value is wrong, Kraal says which line, and the kraals keep their look until it is fixed.
 
 | Name | Meaning |
 | --- | --- |
@@ -55,20 +65,63 @@ Anything you leave out comes from Dark grey. Scroll bars, selections and the hea
 
 To share a theme, send its file from **Settings > Theme > Open themes folder**. The other person puts it in the same folder on their PC and chooses it in the menu.
 
-## Saved files
+## Where Kraal saves things
 
-`%APPDATA%\Kraal` holds `settings.json` and `layout.json`, each with its previous version in a `.bak` file. Your own themes are in its `themes` folder.
-Layout changes are saved within about a second. If a file is damaged, Kraal uses the backup and keeps the damaged file. If neither can be read, Kraal says so and does not start.
+Your settings, layout and own themes are in `%APPDATA%\Kraal`. Layout changes are saved within about a second.
 
-To try things without touching your real settings and layout:
+Kraal keeps a backup of the settings and layout. If a file is damaged, Kraal uses the backup and keeps the damaged file. If neither can be read, Kraal says so and does not start.
+
+## Updating and uninstalling
+
+> 🚧 **Placeholder:** to be written with the installer.
+
+## Help and problems
+
+> 🚧 **Placeholder:** common questions, and how to report a problem.
+
+---
+
+# Developing Kraal
+
+This part is for people who want to build Kraal from the source code or change it.
+
+## What you need
+
+- Stable Rust (`x86_64-pc-windows-msvc`)
+- The Visual Studio C++ Build Tools, with a Windows SDK
+
+## Build and run
+
+```powershell
+git clone https://github.com/nixiso/kraal.git
+cd kraal
+cargo run
+```
+
+This starts a development version, which also shows a log. It uses the same settings and layout as an installed Kraal, and only one of them can run at a time.
+
+To try things without touching your real settings and layout, give it another data folder:
 
 ```powershell
 cargo run -- --data-folder "$env:TEMP\kraal-data"
 ```
 
-New fences get their folders in `Documents\Kraal` until you change the default folder in that copy's settings.
+New kraals still get their folders in `Documents\Kraal` until you change the default folder in that copy's settings.
+
+## Install your own build
+
+```powershell
+cargo install --path .
+kraal
+```
+
+This builds the release version and puts it in `%USERPROFILE%\.cargo\bin`. Exit Kraal before installing again.
+
+Turn on **Start with Windows** from the installed version: Windows will start whichever copy you turned it on from.
 
 ## Checks
+
+Run these before committing:
 
 ```powershell
 cargo fmt --check
@@ -76,7 +129,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-## Source
+## Making a release
+
+> 🚧 **Placeholder:** to be written with the installer and the automated releases.
+
+## Contributing
+
+> 🚧 **Placeholder:** whether and how to send changes.
+
+## Source files
+
+The source code calls a kraal a "fence", its working name during development.
 
 | File | Purpose |
 | --- | --- |
@@ -98,3 +161,9 @@ cargo test
 | `src/autostart.rs` | Start with Windows |
 | `src/folders.rs` | Folder names and creation |
 | `src/options.rs` | Command-line options |
+
+---
+
+# Licence
+
+> 🚧 **Placeholder:** Kraal will be released under the MIT licence.

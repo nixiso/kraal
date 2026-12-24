@@ -1,5 +1,4 @@
 //! Kraal shows folders as translucent panels on the desktop.
-//! See `docs/kraal-spec.md`.
 
 // Release builds have no console. Debug builds keep it, for the log.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

@@ -157,19 +157,19 @@ pub fn show_menu(window: HWND, at: POINT, state: &MenuState) -> Result<Option<Tr
     let settings = state.settings;
 
     let menu = new_menu()?;
-    builder.item(&menu, "New fence...", false, TrayCommand::NewFence)?;
-    let text = "New fence from existing folder...";
+    builder.item(&menu, "New kraal...", false, TrayCommand::NewFence)?;
+    let text = "New kraal from existing folder...";
     builder.item(&menu, text, false, TrayCommand::LinkFolder)?;
-    let text = "Add fences for all folders...";
+    let text = "Add kraals for all folders...";
     builder.item(&menu, text, false, TrayCommand::AddAllFolders)?;
     if state.has_fences {
         separator(&menu)?;
         let lock = TrayCommand::LockAll(!state.all_locked);
-        builder.item(&menu, "Lock all fences", state.all_locked, lock)?;
+        builder.item(&menu, "Lock all kraals", state.all_locked, lock)?;
         let text = if state.hidden {
-            "Show all fences"
+            "Show all kraals"
         } else {
-            "Hide all fences"
+            "Hide all kraals"
         };
         builder.item(&menu, text, false, TrayCommand::HideAll(!state.hidden))?;
     }

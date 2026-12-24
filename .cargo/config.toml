@@ -1,0 +1,5 @@
+# Builds the Visual C++ runtime into kraal.exe. Without this, Kraal needs
+# VCRUNTIME140.dll, which is missing on some PCs.
+# A RUSTFLAGS environment variable would replace this setting, so do not set one.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
